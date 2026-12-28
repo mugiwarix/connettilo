@@ -41,6 +41,11 @@ enum Commands {
         /// UDP port to listen on
         #[arg(short, long, default_value = "41800")]
         port: u16,
+
+        /// Peer to connect to on startup: IP:PORT:KEM_PUBKEY_HEX
+        /// Can be specified multiple times.
+        #[arg(long = "peer")]
+        peers: Vec<String>,
     },
 
     /// Connect to a specific peer
@@ -135,10 +140,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             node::serve(node).await?;
         }
 
-        Commands::Run { port } => {
+        Commands::Run { port, peers } => {
             let keys = NodeKeys::load(&keys_dir)?;
             let node = Arc::new(Node::new(keys, port).await?);
-            node::run(node).await?;
+
+            // Parse peer configs: IP:PORT:KEM_HEX
+            let mut peer_configs = Vec::new();
+            for peer_str in &peers {
+                let parts: Vec<&str> = peer_str.splitn(3, ':').collect();
+                if parts.len() != 3 {
+                    eprintln!("Invalid peer format: {}. Expected IP:PORT:KEM_HEX", peer_str);
+                    continue;
+                }
+                let ip: std::net::IpAddr = match parts[0].parse() {
+                    Ok(ip) => ip,
+                    Err(e) => {
+                        eprintln!("Invalid IP in peer {}: {}", peer_str, e);
+                        continue;
+                    }
+                };
+                let peer_port: u16 = match parts[1].parse() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("Invalid port in peer {}: {}", peer_str, e);
+                        continue;
+                    }
+                };
+                let kem_pubkey = match hex::decode(parts[2]) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        eprintln!("Invalid KEM key in peer {}: {}", peer_str, e);
+                        continue;
+                    }
+                };
+                peer_configs.push(connettilo::node::PeerConfig {
+                    addr: std::net::SocketAddr::new(ip, peer_port),
+                    kem_pubkey,
+                });
+            }
+
+            node::run(node, peer_configs).await?;
         }
 
         Commands::Connect {

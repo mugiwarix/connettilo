@@ -382,6 +382,32 @@ impl TunManager {
     }
 }
 
+/// Add a route for a peer's IPv6 address through a TUN interface.
+///
+/// Uses the `ip` command. Requires root or CAP_NET_ADMIN.
+#[cfg(target_os = "linux")]
+pub fn add_tun_route(tun_name: &str, peer_ipv6: &Ipv6Addr) -> Result<(), LanError> {
+    use std::process::Command;
+
+    let output = Command::new("ip")
+        .args(["-6", "route", "add", &format!("{}/128", peer_ipv6), "dev", tun_name])
+        .output()
+        .map_err(|e| LanError::Tun(format!("ip route add: {}", e)))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Ignore "File exists" errors
+        if !stderr.contains("File exists") {
+            return Err(LanError::Tun(format!("ip route add failed: {}", stderr)));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn add_tun_route(_tun_name: &str, _peer_ipv6: &Ipv6Addr) -> Result<(), LanError> {
+    Ok(())
+}
+
 /// A real TUN device backed by the `tun` crate.
 #[cfg(target_os = "linux")]
 pub struct RealTunDevice {

@@ -16,7 +16,7 @@ use crate::discovery::{
     DiscoveryResponder, SprayPacket, SpraySender,
 };
 use crate::identity::Identity;
-use crate::lan::{LanRouter, PeerInfo, PeerTable, TunConfig, TunManager};
+use crate::lan::{add_tun_route, LanRouter, PeerInfo, PeerTable, TunConfig, TunManager};
 use crate::nat::NatTraversal;
 use crate::transport::{
     generate_static_keypair, static_keypair_from_bytes, static_public_key_bytes,
@@ -533,6 +533,139 @@ pub async fn status(node: &Node) -> Result<(), NodeError> {
     Ok(())
 }
 
+/// Configuration for an outgoing peer connection.
+#[derive(Debug, Clone)]
+pub struct PeerConfig {
+    /// Peer's socket address (IP:port).
+    pub addr: SocketAddr,
+    /// Peer's ML-KEM-1024 static public key.
+    pub kem_pubkey: Vec<u8>,
+}
+
+/// Connect to a peer and optionally add a TUN route.
+///
+/// This is the reusable connection logic used by both the `connect` CLI command
+/// and the `run` command's outgoing peer connections.
+///
+/// Returns after the encrypted channel is established and the peer is added
+/// to the routing table. Does NOT enter a keep-alive loop.
+pub async fn connect_to_peer(
+    node: Arc<Node>,
+    peer_addr: SocketAddr,
+    peer_kem_pubkey: &[u8],
+    tun_name: Option<&str>,
+) -> Result<(), NodeError> {
+    println!("  [{}] Connecting to {}...", now_str(), peer_addr);
+
+    // Phase 1: Send spray packet
+    let spray = SprayPacket::new(&node.keys.identity);
+    node.socket.send_to(&spray.to_bytes(), peer_addr).await?;
+
+    // Phase 2: Wait for cookie
+    let mut buf = [0u8; 65535];
+    let cookie = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (len, src) = node.socket.recv_from(&mut buf).await?;
+            if src != peer_addr {
+                continue;
+            }
+            if len >= 2 && buf[0] == 0xD1 && buf[1] == 0x02 {
+                return Ok(CookiePacket::from_bytes(&buf[..len]));
+            }
+        }
+    })
+    .await
+    .map_err(|_| NodeError::Timeout)?
+    .map_err(|e: std::io::Error| NodeError::Io(e))?
+    .map_err(|e| NodeError::Discovery(e.to_string()))?;
+
+    // Phase 3: Send fragmented key exchange
+    let payload = build_key_exchange_payload(&node.keys.identity, &cookie);
+    let fragments = fragment_payload(&payload, rand::random::<u16>());
+    for frag in &fragments {
+        node.socket.send_to(&frag.to_bytes(), peer_addr).await?;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Phase 4: PQ Noise handshake
+    let mut initiator = Initiator::new(
+        node.keys.static_key.clone(),
+        peer_kem_pubkey,
+    )
+    .map_err(|e| NodeError::Transport(e.to_string()))?;
+
+    let mut hs_buf = [0u8; 65535];
+    let n1 = initiator
+        .write_message_1(&mut hs_buf)
+        .map_err(|e| NodeError::Transport(e.to_string()))?;
+    node.socket.send_to(&hs_buf[..n1], peer_addr).await?;
+
+    // Wait for handshake message 2
+    let n2 = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (len, src) = node.socket.recv_from(&mut buf).await?;
+            if src == peer_addr && len > 0 && buf[0] != 0xD1 {
+                return Ok(len);
+            }
+        }
+    })
+    .await
+    .map_err(|_| NodeError::Timeout)?
+    .map_err(|e: std::io::Error| NodeError::Io(e))?;
+
+    let mut transport = initiator
+        .read_message_2_and_finalize(&buf[..n2])
+        .map_err(|e| NodeError::HandshakeFailed(e.to_string()))?;
+
+    // Exchange IPv6: receive peer's, send ours
+    let (n, _src) = tokio::time::timeout(
+        Duration::from_secs(5),
+        node.socket.recv_from(&mut buf),
+    )
+    .await
+    .map_err(|_| NodeError::Timeout)?
+    .map_err(|e: std::io::Error| NodeError::Io(e))?;
+
+    let mut dec_buf = [0u8; 256];
+    let dn = transport
+        .receive(&buf[..n], &mut dec_buf)
+        .map_err(|e| NodeError::Transport(e.to_string()))?;
+
+    let peer_ipv6 = if dn == 16 {
+        std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&dec_buf[..16]).unwrap())
+    } else {
+        return Err(NodeError::HandshakeFailed("invalid IPv6 exchange".into()));
+    };
+
+    // Send our IPv6
+    let mut msg_buf = [0u8; 256];
+    let n = transport
+        .send(&node.ipv6().octets(), &mut msg_buf)
+        .map_err(|e| NodeError::Transport(e.to_string()))?;
+    node.socket.send_to(&msg_buf[..n], peer_addr).await?;
+
+    println!("  [{}] Connected to {} (IPv6: {})", now_str(), peer_addr, peer_ipv6);
+
+    // Add peer to routing table
+    let info = PeerInfo {
+        ipv6: peer_ipv6,
+        endpoint: peer_addr,
+        public_key: vec![],
+    };
+    node.peer_table.add_peer(info, transport).await;
+
+    // Add TUN route if requested
+    if let Some(name) = tun_name {
+        if let Err(e) = add_tun_route(name, &peer_ipv6) {
+            println!("  [{}] Failed to add route: {}", now_str(), e);
+        } else {
+            println!("  [{}] Route added for {}", now_str(), peer_ipv6);
+        }
+    }
+
+    Ok(())
+}
+
 /// Run a full connettilo node: TUN device + discovery + data plane.
 ///
 /// This combines:
@@ -540,10 +673,12 @@ pub async fn status(node: &Node) -> Result<(), NodeError> {
 /// - Discovery responder (spray, cookie, key exchange)
 /// - PQ Noise handshake handling
 /// - Data plane: TUN ↔ UDP packet forwarding through encrypted transports
+/// - Outgoing connections to specified peers
+/// - Automatic TUN route addition for connected peers
 ///
 /// Requires root or CAP_NET_ADMIN for TUN device creation.
 #[cfg(target_os = "linux")]
-pub async fn run(node: Arc<Node>) -> Result<(), NodeError> {
+pub async fn run(node: Arc<Node>, peers: Vec<PeerConfig>) -> Result<(), NodeError> {
     println!("connettilo run");
     println!("  IPv6:       {}", node.ipv6());
     println!("  Port:       {}", node.port);
@@ -567,13 +702,33 @@ pub async fn run(node: Arc<Node>) -> Result<(), NodeError> {
         }
     };
 
+    let tun_name = tun.name().to_string();
     let mtu = tun.mtu() as usize;
     println!("  [{}] MTU: {}", now_str(), mtu);
     println!();
+
+    // Step 2: Connect to specified peers (outgoing)
+    for peer_config in &peers {
+        println!("  [{}] Connecting to peer {}...", now_str(), peer_config.addr);
+        let node_clone = Arc::clone(&node);
+        let tun_name_clone = tun_name.clone();
+        let peer_addr = peer_config.addr;
+        let peer_kem = peer_config.kem_pubkey.clone();
+        tokio::spawn(async move {
+            if let Err(e) = connect_to_peer(node_clone, peer_addr, &peer_kem, Some(&tun_name_clone)).await {
+                println!("  [{}] Failed to connect to {}: {}", now_str(), peer_addr, e);
+            }
+        });
+    }
+
+    if !peers.is_empty() {
+        println!();
+    }
+
     println!("  [{}] Starting data plane...", now_str());
     println!();
 
-    // Step 2: Shared state for the data plane
+    // Step 3: Shared state for the data plane
     let discovery = Arc::new(DiscoveryResponder::new(Arc::clone(&node.socket)));
     let pending: Arc<Mutex<HashMap<SocketAddr, PendingHandshake>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -581,11 +736,12 @@ pub async fn run(node: Arc<Node>) -> Result<(), NodeError> {
     // Channel for packets from UDP to TUN
     let (tun_tx, mut tun_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(100);
 
-    // Step 3: UDP → TUN task (inbound packets)
+    // Step 4: UDP → TUN task (inbound packets)
     let node_udp = Arc::clone(&node);
     let discovery_udp = Arc::clone(&discovery);
     let pending_udp = Arc::clone(&pending);
     let tun_tx_udp = tun_tx.clone();
+    let tun_name_udp = tun_name.clone();
     let udp_task = tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         loop {
@@ -664,6 +820,12 @@ pub async fn run(node: Arc<Node>) -> Result<(), NodeError> {
                                         public_key: peer_info.public_key,
                                     };
                                     node_udp.peer_table.add_peer(info, transport).await;
+                                    // Add TUN route for this peer
+                                    if let Err(e) = add_tun_route(&tun_name_udp, &peer_ipv6) {
+                                        println!("  [{}] Failed to add route: {}", now_str(), e);
+                                    } else {
+                                        println!("  [{}] Route added for {}", now_str(), peer_ipv6);
+                                    }
                                     println!("  [{}] Peer added to routing table", now_str());
                                 }
                             }
@@ -689,7 +851,7 @@ pub async fn run(node: Arc<Node>) -> Result<(), NodeError> {
         }
     });
 
-    // Step 4: TUN task (handles both read from TUN and write to TUN)
+    // Step 5: TUN task (handles both read from TUN and write to TUN)
     let node_tun = Arc::clone(&node);
     let tun_task = tokio::spawn(async move {
         let mut read_buf = vec![0u8; mtu + 64];
@@ -731,7 +893,7 @@ pub async fn run(node: Arc<Node>) -> Result<(), NodeError> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn run(_node: Arc<Node>) -> Result<(), NodeError> {
+pub async fn run(_node: Arc<Node>, _peers: Vec<PeerConfig>) -> Result<(), NodeError> {
     Err(NodeError::Nat("TUN device only supported on Linux".into()))
 }
 
