@@ -1,26 +1,29 @@
-//! Node logic: serve, connect, and discover commands.
+//! Node logic: symmetric P2P node with auto-discovery.
 //!
-//! Ties together all modules (identity, transport, nat, discovery, lan)
-//! into a running connettilo node.
+//! Each node is indistinguishable: it sprays for discovery, responds to
+//! sprays, initiates key exchange on cookie receipt, and completes handshakes.
+//! Configuration comes from a YAML file (subnets, accepted keys).
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 
+use crate::config::Config;
 use crate::discovery::{
     build_key_exchange_payload, fragment_payload, CookiePacket, DiscoveryAction,
-    DiscoveryResponder, SprayPacket, SpraySender,
+    DiscoveryResponder, SprayPacket, SpraySender, KEY_EXCHANGE_TYPE, VERSION,
 };
+use crate::nat::{NatTraversal, DEFAULT_PORT};
 use crate::identity::Identity;
-use crate::lan::{add_tun_route, LanRouter, PeerInfo, PeerTable, TunConfig, TunManager};
-use crate::nat::NatTraversal;
+use crate::lan::{PeerInfo, PeerTable, LanRouter};
 use crate::transport::{
     generate_static_keypair, static_keypair_from_bytes, static_public_key_bytes,
-    static_secret_key_bytes, Initiator, Responder, StaticKeyPair,
+    static_secret_key_bytes, Initiator, Responder, StaticKeyPair, PqTransport,
+    ML_KEM_1024_PUBLIC_KEY_SIZE,
 };
 use thiserror::Error;
 
@@ -46,6 +49,9 @@ pub enum NodeError {
     HandshakeFailed(String),
 }
 
+/// Packet type byte for KEM pubkey exchange (sent after key exchange verification).
+const KEM_PUBKEY_MAGIC: u8 = 0xD2;
+
 /// Key material stored on disk.
 pub struct NodeKeys {
     /// ML-DSA-87 identity (32-byte seed).
@@ -59,12 +65,10 @@ impl NodeKeys {
     pub fn generate_and_save(dir: &Path) -> Result<Self, NodeError> {
         std::fs::create_dir_all(dir)?;
 
-        // Generate ML-DSA-87 identity
         let identity = Identity::generate();
         let seed_path = dir.join("connettilo.seed");
         std::fs::write(&seed_path, identity.seed())?;
 
-        // Generate ML-KEM-1024 static keypair
         let static_key = generate_static_keypair()
             .map_err(|e| NodeError::Transport(e.to_string()))?;
         let kem_pub_path = dir.join("connettilo.kem.pub");
@@ -72,7 +76,6 @@ impl NodeKeys {
         std::fs::write(&kem_pub_path, static_public_key_bytes(&static_key))?;
         std::fs::write(&kem_sec_path, static_secret_key_bytes(&static_key))?;
 
-        // Also save the ML-DSA public key for sharing
         let pub_path = dir.join("connettilo.pub");
         std::fs::write(&pub_path, identity.public_key())?;
 
@@ -107,7 +110,7 @@ impl NodeKeys {
         Ok(Self { identity, static_key })
     }
 
-    /// Get the ML-KEM static public key bytes (for sharing with peers).
+    /// Get the ML-KEM static public key bytes.
     pub fn static_public_key(&self) -> Vec<u8> {
         static_public_key_bytes(&self.static_key)
     }
@@ -151,7 +154,7 @@ impl Node {
     }
 
     /// Get our IPv6 address.
-    pub fn ipv6(&self) -> std::net::Ipv6Addr {
+    pub fn ipv6(&self) -> Ipv6Addr {
         self.keys.identity.ipv6()
     }
 
@@ -161,367 +164,722 @@ impl Node {
     }
 }
 
-/// A pending handshake: identity verified, waiting for Noise handshake msg 1.
-struct PendingHandshake {
-    peer_info: PeerInfo,
-    responder: Responder,
+/// State for a peer connection in progress.
+struct PeerState {
+    /// Peer's IPv6 (from spray or key exchange)
+    ipv6: Option<Ipv6Addr>,
+    /// Peer's ML-DSA public key (from key exchange)
+    ml_dsa_pubkey: Option<Vec<u8>>,
+    /// Peer's ML-KEM public key (from key exchange or KEM pubkey packet)
+    kem_pubkey: Option<Vec<u8>>,
+    /// Our role: true if we are the initiator
+    is_initiator: bool,
+    /// Responder state (if we are the responder)
+    responder: Option<Responder>,
+    /// Initiator state (if we are the initiator)
+    initiator: Option<Initiator>,
 }
 
-/// Run as a responder: listen for spray packets, handle discovery, and
-/// complete PQ Noise handshakes with verified peers.
-pub async fn serve(node: Arc<Node>) -> Result<(), NodeError> {
-    println!("connettilo serve");
-    println!("  IPv6:       {}", node.ipv6());
-    println!("  Port:       {}", node.port);
-    println!("  Pubkey:     {} bytes", node.keys.identity.public_key().len());
-    println!("  KEM pubkey: {} bytes", node.static_public_key().len());
+impl PeerState {
+    fn new() -> Self {
+        Self {
+            ipv6: None,
+            ml_dsa_pubkey: None,
+            kem_pubkey: None,
+            is_initiator: false,
+            responder: None,
+            initiator: None,
+        }
+    }
+}
+
+/// Run the symmetric node: spray + respond + initiate + handshake.
+pub async fn run_node(node: Arc<Node>, config: Config) -> Result<(), NodeError> {
+    let our_ipv6 = node.ipv6();
+    let our_kem_pubkey = node.static_public_key();
+
+    println!("  Our KEM pubkey (hex, first 64): {}", &hex::encode(&our_kem_pubkey)[..64]);
     println!();
-    println!("Share your KEM public key with peers so they can connect:");
-    println!("  {}", hex::encode(&node.static_public_key()[..32]));
-    println!("  ...");
-    println!();
-    println!("Listening...");
+
+    // Start spray sender if subnets are configured
+    if !config.subnets.is_empty() && config.spray_interval > 0 {
+        let subnet_refs: Vec<&str> = config.subnets.iter().map(|s| s.as_str()).collect();
+        let spray_sender = SpraySender::new(
+            Arc::clone(&node.socket),
+            Arc::new(node.keys.identity.clone()),
+            DEFAULT_PORT,
+            Duration::from_secs(config.spray_interval),
+            &subnet_refs,
+            config.concurrency,
+        );
+        println!("  Spray targets: {} addresses", spray_sender.targets().len());
+        tokio::spawn(async move {
+            spray_sender.run().await;
+        });
+        println!();
+    }
 
     let discovery = Arc::new(DiscoveryResponder::new(Arc::clone(&node.socket)));
-    let pending: Arc<Mutex<HashMap<SocketAddr, PendingHandshake>>> =
+
+    // Per-peer state machine
+    let peer_states: Arc<Mutex<HashMap<SocketAddr, PeerState>>> =
         Arc::new(Mutex::new(HashMap::new()));
+
+    // Endpoints with established connections (skip re-discovery)
+    let connected_endpoints: Arc<Mutex<std::collections::HashSet<SocketAddr>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
+
+    // IPv6 addresses with established connections (skip re-discovery via different endpoints)
+    let connected_ipv6s: Arc<Mutex<std::collections::HashSet<Ipv6Addr>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
+
+    // IPv6 addresses with handshakes in progress (prevent parallel handshakes)
+    let pending_ipv6s: Arc<Mutex<std::collections::HashSet<Ipv6Addr>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
+
+    // Endpoints learned via gossip (targeted spray candidates)
+    let gossiped_endpoints: Arc<Mutex<std::collections::HashSet<SocketAddr>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
+
+    println!("Listening on port {}...", node.port);
+    println!();
+
     let mut buf = [0u8; 65535];
 
     loop {
-        let (len, source) = node.socket.recv_from(&mut buf).await?;
+        let (len, source) = match node.socket.recv_from(&mut buf).await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("Recv error: {}", e);
+                continue;
+            }
+        };
         let data = &buf[..len];
 
         if data.is_empty() {
             continue;
         }
 
-        // Discovery packet?
-        if data[0] == 0xD1 {
-            match discovery.handle_packet(data, source).await {
-                Ok(DiscoveryAction::CookieSent { .. }) => {
-                    println!("  [{}] Spray from {} -> cookie sent", now_str(), source);
-                }
-                Ok(DiscoveryAction::FragmentReceived) => {}
-                Ok(DiscoveryAction::IdentityVerified {
-                    source,
-                    public_key,
-                    ipv6,
-                }) => {
-                    println!(
-                        "  [{}] Identity verified: {} ({})",
-                        now_str(),
-                        ipv6,
-                        source
-                    );
-
-                    // Create a Noise responder with our persistent static KEM key.
-                    // The initiator will send handshake msg 1 next.
-                    let responder = match Responder::new(node.keys.static_key.clone()) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            println!("  [{}] Handshake init failed: {}", now_str(), e);
-                            continue;
-                        }
-                    };
-
-                    let info = PeerInfo {
-                        ipv6,
-                        endpoint: source,
-                        public_key,
-                    };
-
-                    let mut p = pending.lock().await;
-                    p.insert(source, PendingHandshake {
-                        peer_info: info,
-                        responder,
-                    });
-                    println!("  [{}] Awaiting handshake from {}", now_str(), source);
-                }
-                Err(_) => {}
-            }
+        // KEM pubkey packet?
+        if data[0] == KEM_PUBKEY_MAGIC && data.len() == 1 + ML_KEM_1024_PUBLIC_KEY_SIZE {
+            handle_kem_pubkey_packet(&node, source, &data[1..], &peer_states, &config).await;
             continue;
         }
 
-        // Check if this is from a pending handshake peer
-        let mut p = pending.lock().await;
-        if let Some(pending_hs) = p.remove(&source) {
-            let PendingHandshake { peer_info, mut responder } = pending_hs;
+        // Discovery packet?
+        if data[0] == 0xD1 && data.len() >= 2 {
+            match data[1] {
+                // === Spray packet: we are the RESPONDER ===
+                VERSION => {
+                    if let Ok(spray) = SprayPacket::from_bytes(data) {
+                        let sender_ipv6 = Ipv6Addr::from(spray.ipv6);
 
-            // This should be Noise handshake message 1
-            match responder.read_message_1(data) {
-                Ok(()) => {
-                    println!("  [{}] Handshake msg 1 from {}", now_str(), source);
+                        // Skip self-sprays (our own IPv6 in the spray packet)
+                        if sender_ipv6 == our_ipv6 {
+                            continue;
+                        }
 
-                    // Send handshake message 2 and finalize
-                    let mut hs_buf = [0u8; 65535];
-                    match responder.write_message_2_and_finalize(&mut hs_buf) {
-                        Ok((n2, transport)) => {
-                            drop(p); // Release lock before async send
-                            if let Err(e) = node.socket.send_to(&hs_buf[..n2], source).await {
-                                println!("  [{}] Failed to send msg 2: {}", now_str(), e);
+                        // Skip already-connected peers (by endpoint or IPv6)
+                        {
+                            let connected = connected_endpoints.lock().await;
+                            if connected.contains(&source) {
                                 continue;
                             }
-                            println!(
-                                "  [{}] Handshake msg 2 sent ({} bytes)",
-                                now_str(),
-                                n2
-                            );
-
-                            // Exchange identity (IPv6 + ML-DSA pubkey)
-                            let mut transport = transport;
-                            match exchange_identity(
-                                &node.socket,
-                                &mut transport,
-                                &node.ipv6(),
-                                &node.keys.identity.public_key(),
-                                source,
-                                true, // responder: send first
-                            ).await {
-                                Ok((peer_ipv6, peer_pubkey)) => {
-                                    println!(
-                                        "  [{}] Handshake complete! Peer IPv6: {}",
-                                        now_str(),
-                                        peer_ipv6
-                                    );
-                                    let info = PeerInfo {
-                                        ipv6: peer_ipv6,
-                                        endpoint: source,
-                                        public_key: peer_pubkey,
-                                    };
-                                    node.peer_table
-                                        .add_peer(info, transport)
-                                        .await;
-                                    println!(
-                                        "  [{}] Peer added to routing table",
-                                        now_str()
-                                    );
-                                }
-                                Err(e) => {
-                                    println!("  [{}] Identity exchange failed: {}", now_str(), e);
-                                }
+                        }
+                        {
+                            let connected_v6 = connected_ipv6s.lock().await;
+                            if connected_v6.contains(&sender_ipv6) {
+                                continue;
                             }
                         }
-                        Err(e) => {
-                            println!("  [{}] Handshake finalize failed: {}", now_str(), e);
+                        {
+                            let pending = pending_ipv6s.lock().await;
+                            if pending.contains(&sender_ipv6) {
+                                continue;
+                            }
+                        }
+
+                        // Record peer's IPv6
+                        {
+                            let mut states = peer_states.lock().await;
+                            let state = states.entry(source).or_insert_with(PeerState::new);
+                            state.ipv6 = Some(sender_ipv6);
+                        }
+
+                        match discovery.handle_packet(data, source).await {
+                            Ok(DiscoveryAction::CookieSent { .. }) => {
+                                println!("  [{}] Spray from {} -> cookie sent", now_str(), source);
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!("  [{}] Spray error from {}: {}", now_str(), source, e);
+                            }
                         }
                     }
                 }
-                Err(e) => {
-                    println!("  [{}] Handshake msg 1 failed: {}", now_str(), e);
-                    // Put the responder back for retry
-                    p.insert(source, PendingHandshake {
-                        peer_info,
-                        responder,
-                    });
+
+                // === Cookie packet: we are the INITIATOR ===
+                CookiePacket::TYPE => {
+                    // Skip already-connected peers (by endpoint)
+                    {
+                        let connected = connected_endpoints.lock().await;
+                        if connected.contains(&source) {
+                            continue;
+                        }
+                    }
+                    // Skip if we know this peer's IPv6 and it's already connected
+                    {
+                        let states = peer_states.lock().await;
+                        if let Some(state) = states.get(&source) {
+                            if let Some(ipv6) = state.ipv6 {
+                                let connected_v6 = connected_ipv6s.lock().await;
+                                if connected_v6.contains(&ipv6) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Ok(cookie) = CookiePacket::from_bytes(data) {
+                        // Tie-breaking: if we know the peer's IPv6, compare
+                        let should_initiate = {
+                            let states = peer_states.lock().await;
+                            match states.get(&source).and_then(|s| s.ipv6) {
+                                Some(peer_ipv6) => our_ipv6 < peer_ipv6,
+                                None => true,
+                            }
+                        };
+
+                        if should_initiate {
+                            println!("  [{}] Cookie from {} -> initiating", now_str(), source);
+                            if let Err(e) = initiate_key_exchange(
+                                &node, source, &cookie, &our_kem_pubkey, &peer_states,
+                            ).await {
+                                eprintln!("  [{}] Init failed: {}", now_str(), e);
+                            }
+                        } else {
+                            println!("  [{}] Cookie from {} -> yielding", now_str(), source);
+                        }
+                    }
                 }
+
+                // === Key exchange fragment: we are the RESPONDER ===
+                KEY_EXCHANGE_TYPE => {
+                    // Skip already-connected peers
+                    {
+                        let connected = connected_endpoints.lock().await;
+                        if connected.contains(&source) {
+                            continue;
+                        }
+                    }
+
+                    match discovery.handle_packet(data, source).await {
+                        Ok(DiscoveryAction::IdentityVerified {
+                            source,
+                            public_key,
+                            kem_public_key,
+                            ipv6,
+                        }) => {
+                            if !config.is_key_accepted(&public_key) {
+                                println!("  [{}] REJECTED {} (not in allowlist)", now_str(), source);
+                                continue;
+                            }
+
+                            // Skip if handshake already in progress or completed for this IPv6
+                            {
+                                let pending = pending_ipv6s.lock().await;
+                                if pending.contains(&ipv6) {
+                                    continue;
+                                }
+                            }
+                            {
+                                let connected_v6 = connected_ipv6s.lock().await;
+                                if connected_v6.contains(&ipv6) {
+                                    continue;
+                                }
+                            }
+
+                            // Mark as pending
+                            pending_ipv6s.lock().await.insert(ipv6);
+
+                            println!("  [{}] Identity verified: {} ({})", now_str(), ipv6, source);
+
+                            // Create responder for the Noise handshake
+                            let responder = match Responder::new(node.keys.static_key.clone()) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    eprintln!("  [{}] Responder creation failed: {}", now_str(), e);
+                                    pending_ipv6s.lock().await.remove(&ipv6);
+                                    continue;
+                                }
+                            };
+
+                            // Store peer info and responder
+                            {
+                                let mut states = peer_states.lock().await;
+                                let state = states.entry(source).or_insert_with(PeerState::new);
+                                state.ipv6 = Some(ipv6);
+                                state.ml_dsa_pubkey = Some(public_key.clone());
+                                state.kem_pubkey = Some(kem_public_key.clone());
+                                state.is_initiator = false;
+                                state.responder = Some(responder);
+                            }
+
+                            // Send our KEM pubkey so the initiator can start the handshake
+                            if let Err(e) = send_kem_pubkey(&node, source, &our_kem_pubkey).await {
+                                eprintln!("  [{}] Failed to send KEM pubkey: {}", now_str(), e);
+                            }
+                        }
+                        Ok(DiscoveryAction::FragmentReceived) => {}
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                }
+
+                _ => {}
+            }
+        } else {
+            // === Handshake message (non-discovery, non-KEM-pubkey) ===
+            handle_handshake_message(&node, source, data, &peer_states, &connected_endpoints, &connected_ipv6s, &pending_ipv6s, &gossiped_endpoints, &config).await;
+        }
+    }
+}
+
+/// Send our KEM pubkey to the peer (after verifying their identity).
+async fn send_kem_pubkey(
+    node: &Arc<Node>,
+    peer_addr: SocketAddr,
+    kem_pubkey: &[u8],
+) -> Result<(), NodeError> {
+    let mut packet = Vec::with_capacity(1 + kem_pubkey.len());
+    packet.push(KEM_PUBKEY_MAGIC);
+    packet.extend_from_slice(kem_pubkey);
+    node.socket.send_to(&packet, peer_addr).await?;
+    Ok(())
+}
+
+/// Handle a KEM pubkey packet from a peer.
+async fn handle_kem_pubkey_packet(
+    node: &Arc<Node>,
+    source: SocketAddr,
+    kem_pubkey: &[u8],
+    peer_states: &Arc<Mutex<HashMap<SocketAddr, PeerState>>>,
+    config: &Config,
+) {
+    let mut states = peer_states.lock().await;
+    let state = match states.get_mut(&source) {
+        Some(s) => s,
+        None => return,
+    };
+
+    state.kem_pubkey = Some(kem_pubkey.to_vec());
+
+    // If we are the initiator and have the peer's KEM pubkey, start the handshake
+    if state.is_initiator && state.initiator.is_none() {
+        let peer_kem = kem_pubkey.to_vec();
+        drop(states);
+
+        println!("  [{}] Got KEM pubkey from {} -> starting handshake", now_str(), source);
+
+        let initiator = match Initiator::new(
+            node.keys.static_key.clone(),
+            &peer_kem,
+        ) {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("  [{}] Initiator creation failed: {}", now_str(), e);
+                return;
+            }
+        };
+
+        let mut hs_buf = [0u8; 65535];
+        let mut initiator = initiator;
+        match initiator.write_message_1(&mut hs_buf) {
+            Ok(n1) => {
+                if let Err(e) = node.socket.send_to(&hs_buf[..n1], source).await {
+                    eprintln!("  [{}] Failed to send handshake msg 1: {}", now_str(), e);
+                    return;
+                }
+                println!("  [{}] Handshake msg 1 sent ({} bytes)", now_str(), n1);
+
+                // Store initiator for when msg 2 arrives
+                let mut states = peer_states.lock().await;
+                if let Some(state) = states.get_mut(&source) {
+                    state.initiator = Some(initiator);
+                }
+            }
+            Err(e) => {
+                eprintln!("  [{}] Handshake msg 1 failed: {}", now_str(), e);
             }
         }
     }
 }
 
-/// Connect to a specific peer: spray -> cookie -> key exchange -> handshake.
-pub async fn connect(
-    node: Arc<Node>,
-    peer_ip: IpAddr,
-    peer_port: u16,
-    peer_kem_pubkey: &[u8],
+/// Initiate key exchange after receiving a cookie (initiator role).
+async fn initiate_key_exchange(
+    node: &Arc<Node>,
+    peer_addr: SocketAddr,
+    cookie: &CookiePacket,
+    our_kem_pubkey: &[u8],
+    peer_states: &Arc<Mutex<HashMap<SocketAddr, PeerState>>>,
 ) -> Result<(), NodeError> {
-    let peer_addr = SocketAddr::new(peer_ip, peer_port);
-
-    println!("connettilo connect");
-    println!("  Our IPv6:   {}", node.ipv6());
-    println!("  Peer:       {}", peer_addr);
-    println!();
-
-    // Phase 1: Send spray packet
-    println!("  [{}] Phase 1: Sending spray...", now_str());
-    let spray = SprayPacket::new(&node.keys.identity);
-    let spray_bytes = spray.to_bytes();
-    node.socket.send_to(&spray_bytes, peer_addr).await?;
-
-    // Phase 2: Wait for cookie
-    println!("  [{}] Phase 2: Waiting for cookie...", now_str());
-    let mut buf = [0u8; 65535];
-    let cookie = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (len, src) = node.socket.recv_from(&mut buf).await?;
-            if src != peer_addr {
-                continue;
-            }
-            if len >= 2 && buf[0] == 0xD1 && buf[1] == 0x02 {
-                return Ok(CookiePacket::from_bytes(&buf[..len]));
-            }
-        }
-    })
-    .await
-    .map_err(|_| NodeError::Timeout)?
-    .map_err(|e: std::io::Error| NodeError::Io(e))?
-    .map_err(|e| NodeError::Discovery(e.to_string()))?;
-    println!("  [{}] Cookie received", now_str());
-
-    // Phase 3: Send fragmented key exchange
-    println!("  [{}] Phase 3: Sending key exchange...", now_str());
-    let payload = build_key_exchange_payload(&node.keys.identity, &cookie);
+    let payload = build_key_exchange_payload(&node.keys.identity, our_kem_pubkey, cookie);
     let fragments = fragment_payload(&payload, rand::random::<u16>());
-    println!("  [{}] Sending {} fragments...", now_str(), fragments.len());
 
     for frag in &fragments {
         let frag_bytes = frag.to_bytes();
         node.socket.send_to(&frag_bytes, peer_addr).await?;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    println!("  [{}] Key exchange sent", now_str());
 
-    // Phase 4: PQ Noise handshake (using our persistent static KEM key)
-    println!("  [{}] Phase 4: PQ Noise handshake...", now_str());
+    println!("  [{}] Sent {} key exchange fragments to {}", now_str(), fragments.len(), peer_addr);
 
-    let mut initiator = Initiator::new(
-        node.keys.static_key.clone(),
-        peer_kem_pubkey,
-    )
-    .map_err(|e| NodeError::Transport(e.to_string()))?;
+    // Mark ourselves as initiator
+    {
+        let mut states = peer_states.lock().await;
+        let state = states.entry(peer_addr).or_insert_with(PeerState::new);
+        state.is_initiator = true;
+    }
 
-    // Send handshake message 1
-    let mut hs_buf = [0u8; 65535];
-    let n1 = initiator
-        .write_message_1(&mut hs_buf)
-        .map_err(|e| NodeError::Transport(e.to_string()))?;
-    node.socket.send_to(&hs_buf[..n1], peer_addr).await?;
-    println!("  [{}] Handshake msg 1 sent ({} bytes)", now_str(), n1);
+    Ok(())
+}
 
-    // Wait for handshake message 2
-    let n2 = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (len, src) = node.socket.recv_from(&mut buf).await?;
-            if src == peer_addr && len > 0 && buf[0] != 0xD1 {
-                return Ok(len);
+/// Handle a handshake message (non-discovery packet).
+async fn handle_handshake_message(
+    node: &Arc<Node>,
+    source: SocketAddr,
+    data: &[u8],
+    peer_states: &Arc<Mutex<HashMap<SocketAddr, PeerState>>>,
+    connected_endpoints: &Arc<Mutex<std::collections::HashSet<SocketAddr>>>,
+    connected_ipv6s: &Arc<Mutex<std::collections::HashSet<Ipv6Addr>>>,
+    pending_ipv6s: &Arc<Mutex<std::collections::HashSet<Ipv6Addr>>>,
+    gossiped_endpoints: &Arc<Mutex<std::collections::HashSet<SocketAddr>>>,
+    config: &Config,
+) {
+    let mut states = peer_states.lock().await;
+    let state = match states.get_mut(&source) {
+        Some(s) => s,
+        None => return,
+    };
+
+    // Responder role: received handshake msg 1
+    if let Some(mut responder) = state.responder.take() {
+        drop(states);
+
+        println!("  [{}] Handshake msg 1 from {}", now_str(), source);
+
+        if let Err(e) = responder.read_message_1(data) {
+            eprintln!("  [{}] Handshake msg 1 read failed: {}", now_str(), e);
+            return;
+        }
+
+        let mut hs_buf = [0u8; 65535];
+        match responder.write_message_2_and_finalize(&mut hs_buf) {
+            Ok((n2, transport)) => {
+                if let Err(e) = node.socket.send_to(&hs_buf[..n2], source).await {
+                    eprintln!("  [{}] Failed to send handshake msg 2: {}", now_str(), e);
+                    return;
+                }
+                println!("  [{}] Handshake msg 2 sent ({} bytes)", now_str(), n2);
+
+                // Exchange identity over encrypted channel
+                finish_handshake(node, source, transport, true, peer_states, connected_endpoints, connected_ipv6s, pending_ipv6s, gossiped_endpoints, config).await;
+            }
+            Err(e) => {
+                eprintln!("  [{}] Handshake msg 2 failed: {}", now_str(), e);
             }
         }
-    })
-    .await
-    .map_err(|_| NodeError::Timeout)?
-    .map_err(|e: std::io::Error| NodeError::Io(e))?;
+        return;
+    }
 
-    let mut transport = initiator
-        .read_message_2_and_finalize(&buf[..n2])
-        .map_err(|e| NodeError::HandshakeFailed(e.to_string()))?;
+    // Initiator role: received handshake msg 2
+    if let Some(initiator) = state.initiator.take() {
+        drop(states);
 
-    println!("  [{}] Handshake complete!", now_str());
+        println!("  [{}] Handshake msg 2 from {}", now_str(), source);
 
-    // Exchange identity (IPv6 + ML-DSA pubkey) over encrypted channel
-    println!("  [{}] Exchanging identity...", now_str());
-    let (peer_ipv6, peer_pubkey) = exchange_identity(
+        match initiator.read_message_2_and_finalize(data) {
+            Ok(transport) => {
+                println!("  [{}] Handshake complete!", now_str());
+                finish_handshake(node, source, transport, false, peer_states, connected_endpoints, connected_ipv6s, pending_ipv6s, gossiped_endpoints, config).await;
+            }
+            Err(e) => {
+                eprintln!("  [{}] Handshake msg 2 read failed: {}", now_str(), e);
+            }
+        }
+        return;
+    }
+}
+
+/// A gossip entry: a hint about a peer's IPv6 and endpoint.
+#[derive(Debug, Clone)]
+struct GossipEntry {
+    ipv6: Ipv6Addr,
+    endpoint: SocketAddr,
+}
+
+/// Encode a list of gossip entries to bytes.
+/// Format: [count(2) + entries...]
+/// entry: [ipv6(16) + is_ipv6(1) + addr(4|16) + port(2)]
+fn encode_gossip(entries: &[GossipEntry]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+    for entry in entries {
+        buf.extend_from_slice(&entry.ipv6.octets());
+        match entry.endpoint {
+            SocketAddr::V4(addr) => {
+                buf.push(0x04); // IPv4 marker
+                buf.extend_from_slice(&addr.ip().octets());
+                buf.extend_from_slice(&addr.port().to_be_bytes());
+            }
+            SocketAddr::V6(addr) => {
+                buf.push(0x06); // IPv6 marker
+                buf.extend_from_slice(&addr.ip().octets());
+                buf.extend_from_slice(&addr.port().to_be_bytes());
+            }
+        }
+    }
+    buf
+}
+
+/// Decode gossip entries from bytes.
+fn decode_gossip(data: &[u8]) -> Result<Vec<GossipEntry>, NodeError> {
+    if data.len() < 2 {
+        return Err(NodeError::Discovery("gossip data too short".into()));
+    }
+    let count = u16::from_be_bytes([data[0], data[1]]) as usize;
+    let mut entries = Vec::with_capacity(count);
+    let mut offset = 2;
+
+    for _ in 0..count {
+        if offset + 16 + 1 > data.len() {
+            return Err(NodeError::Discovery("gossip entry truncated".into()));
+        }
+        let ipv6 = Ipv6Addr::from(<[u8; 16]>::try_from(&data[offset..offset + 16]).unwrap());
+        offset += 16;
+
+        let is_ipv6 = data[offset];
+        offset += 1;
+
+        let endpoint = if is_ipv6 == 0x04 {
+            if offset + 4 + 2 > data.len() {
+                return Err(NodeError::Discovery("gossip IPv4 entry truncated".into()));
+            }
+            let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&data[offset..offset + 4]).unwrap());
+            offset += 4;
+            let port = u16::from_be_bytes([data[offset], data[offset + 1]]);
+            offset += 2;
+            SocketAddr::new(IpAddr::V4(ip), port)
+        } else if is_ipv6 == 0x06 {
+            if offset + 16 + 2 > data.len() {
+                return Err(NodeError::Discovery("gossip IPv6 entry truncated".into()));
+            }
+            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&data[offset..offset + 16]).unwrap());
+            offset += 16;
+            let port = u16::from_be_bytes([data[offset], data[offset + 1]]);
+            offset += 2;
+            SocketAddr::new(IpAddr::V6(ip), port)
+        } else {
+            return Err(NodeError::Discovery("invalid gossip address type".into()));
+        };
+
+        entries.push(GossipEntry { ipv6, endpoint });
+    }
+
+    Ok(entries)
+}
+
+/// Exchange gossip (peer endpoint hints) over the encrypted transport.
+/// Both sides send their known peers, then receive the other's list.
+async fn exchange_gossip(
+    socket: &UdpSocket,
+    transport: &mut PqTransport,
+    peer_addr: SocketAddr,
+    our_peers: Vec<GossipEntry>,
+    is_responder: bool,
+) -> Result<Vec<GossipEntry>, NodeError> {
+    const MAX_GOSSIP_SIZE: usize = 65535;
+
+    let send_data = encode_gossip(&our_peers);
+    let mut send_buf = vec![0u8; MAX_GOSSIP_SIZE];
+    let mut recv_buf = vec![0u8; 65535];
+
+    async fn send_gossip(
+        socket: &UdpSocket,
+        transport: &mut PqTransport,
+        data: &[u8],
+        send_buf: &mut [u8],
+        peer_addr: SocketAddr,
+    ) -> Result<(), NodeError> {
+        let n = transport
+            .send(data, send_buf)
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        socket.send_to(&send_buf[..n], peer_addr).await?;
+        Ok(())
+    }
+
+    async fn recv_gossip(
+        socket: &UdpSocket,
+        transport: &mut PqTransport,
+        recv_buf: &mut [u8],
+    ) -> Result<Vec<GossipEntry>, NodeError> {
+        let (n, _src) = tokio::time::timeout(
+            Duration::from_secs(5),
+            socket.recv_from(recv_buf),
+        )
+        .await
+        .map_err(|_| NodeError::Timeout)?
+        .map_err(|e: std::io::Error| NodeError::Io(e))?;
+
+        let mut dec_buf = vec![0u8; MAX_GOSSIP_SIZE];
+        let dn = transport
+            .receive(&recv_buf[..n], &mut dec_buf)
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+
+        decode_gossip(&dec_buf[..dn])
+    }
+
+    if is_responder {
+        send_gossip(socket, transport, &send_data, &mut send_buf, peer_addr).await?;
+        recv_gossip(socket, transport, &mut recv_buf).await
+    } else {
+        let result = recv_gossip(socket, transport, &mut recv_buf).await?;
+        send_gossip(socket, transport, &send_data, &mut send_buf, peer_addr).await?;
+        Ok(result)
+    }
+}
+
+/// Complete the handshake: exchange identity, check allowlist, add peer, exchange gossip.
+async fn finish_handshake(
+    node: &Arc<Node>,
+    source: SocketAddr,
+    mut transport: PqTransport,
+    is_responder: bool,
+    peer_states: &Arc<Mutex<HashMap<SocketAddr, PeerState>>>,
+    connected_endpoints: &Arc<Mutex<std::collections::HashSet<SocketAddr>>>,
+    connected_ipv6s: &Arc<Mutex<std::collections::HashSet<Ipv6Addr>>>,
+    pending_ipv6s: &Arc<Mutex<std::collections::HashSet<Ipv6Addr>>>,
+    gossiped_endpoints: &Arc<Mutex<std::collections::HashSet<SocketAddr>>>,
+    config: &Config,
+) {
+    match exchange_identity(
         &node.socket,
         &mut transport,
         &node.ipv6(),
         &node.keys.identity.public_key(),
-        peer_addr,
-        false, // initiator: receive first
-    )
-    .await?;
+        source,
+        is_responder,
+    ).await {
+        Ok((peer_ipv6, peer_pubkey)) => {
+            if !config.is_key_accepted(&peer_pubkey) {
+                println!("  [{}] REJECTED {} after handshake (not in allowlist)", now_str(), source);
+                pending_ipv6s.lock().await.remove(&peer_ipv6);
+                return;
+            }
 
-    println!("  [{}] Peer IPv6: {}", now_str(), peer_ipv6);
-    println!();
-    println!("Connected! Encrypted channel established.");
-    println!("  Our IPv6:  {}", node.ipv6());
-    println!("  Peer IPv6: {}", peer_ipv6);
-    println!("  Transport: PQ Noise_IK (ML-KEM-1024 + ChaCha20-Poly1305)");
+            println!("  [{}] Connected to {} ({})", now_str(), peer_ipv6, source);
 
-    // Add peer to routing table
-    let info = PeerInfo {
-        ipv6: peer_ipv6,
-        endpoint: peer_addr,
-        public_key: peer_pubkey,
-    };
-    node.peer_table.add_peer(info, transport).await;
+            // Move from pending to connected
+            pending_ipv6s.lock().await.remove(&peer_ipv6);
+            connected_endpoints.lock().await.insert(source);
+            connected_ipv6s.lock().await.insert(peer_ipv6);
 
-    println!();
-    println!("Press Ctrl+C to disconnect.");
+            // Exchange gossip: share known peer endpoints
+            let mut our_peers: Vec<GossipEntry> = {
+                let peers = node.peer_table.all_peers().await;
+                peers.iter().map(|p| GossipEntry {
+                    ipv6: p.ipv6,
+                    endpoint: p.endpoint,
+                }).collect()
+            };
+            // Include the peer we just connected to
+            our_peers.push(GossipEntry {
+                ipv6: peer_ipv6,
+                endpoint: source,
+            });
 
-    // Keep alive loop
-    loop {
-        tokio::time::sleep(Duration::from_secs(25)).await;
-        node.nat
-            .send_keepalive(peer_addr)
-            .await
-            .map_err(|e| NodeError::Nat(e.to_string()))?;
-    }
-}
+            match exchange_gossip(
+                &node.socket,
+                &mut transport,
+                source,
+                our_peers,
+                is_responder,
+            ).await {
+                Ok(gossiped) => {
+                    println!("  [{}] Gossip exchange with {}: received {} entr(ies)", now_str(), source, gossiped.len());
+                    if !gossiped.is_empty() {
+                        let mut gossip_set = gossiped_endpoints.lock().await;
+                        for entry in &gossiped {
+                            // Skip ourselves and already-connected peers
+                            if entry.ipv6 == node.ipv6() {
+                                continue;
+                            }
+                            if connected_ipv6s.lock().await.contains(&entry.ipv6) {
+                                continue;
+                            }
+                            gossip_set.insert(entry.endpoint);
+                            println!("  [{}]   Learned: {} at {}", now_str(), entry.ipv6, entry.endpoint);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("  [{}] Gossip exchange failed: {}", now_str(), e);
+                }
+            }
 
-/// Run the spray sender to announce presence to target ranges.
-pub async fn discover(node: Arc<Node>, interval_secs: u64, subnets: &[&str]) -> Result<(), NodeError> {
-    println!("connettilo discover");
-    println!("  IPv6:     {}", node.ipv6());
-    println!("  Interval: {}s", interval_secs);
-    println!("  Subnets:  {:?}", subnets);
-    println!();
+            // Get peer's KEM pubkey from state
+            let kem_pubkey = {
+                let states = peer_states.lock().await;
+                states.get(&source).and_then(|s| s.kem_pubkey.clone()).unwrap_or_default()
+            };
 
-    let sender = SpraySender::new(
-        Arc::clone(&node.socket),
-        Arc::new(node.keys.identity.clone()),
-        node.port,
-        Duration::from_secs(interval_secs),
-        subnets,
-    );
+            let peer_info = PeerInfo {
+                ipv6: peer_ipv6,
+                endpoint: source,
+                public_key: peer_pubkey,
+                kem_public_key: kem_pubkey,
+            };
 
-    println!("Spray targets: {} addresses", sender.targets().len());
-    println!("Starting spray cycles...");
-    println!();
+            node.peer_table.add_peer(peer_info, transport).await;
 
-    sender.run().await;
-    Ok(())
-}
-
-/// Show node status.
-pub async fn status(node: &Node) -> Result<(), NodeError> {
-    println!("connettilo status");
-    println!("  IPv6:       {}", node.ipv6());
-    println!("  Port:       {}", node.port);
-    println!("  Peers:      {}", node.peer_table.peer_count().await);
-    println!();
-
-    let peers = node.peer_table.all_peers().await;
-    if peers.is_empty() {
-        println!("No connected peers.");
-    } else {
-        println!("Connected peers:");
-        for peer in &peers {
-            println!("  {} ({})", peer.ipv6, peer.endpoint);
+            // Clean up state
+            peer_states.lock().await.remove(&source);
+        }
+        Err(e) => {
+            eprintln!("  [{}] Identity exchange failed: {}", now_str(), e);
+            // Remove from pending on failure
+            let states = peer_states.lock().await;
+            if let Some(state) = states.get(&source) {
+                if let Some(ipv6) = state.ipv6 {
+                    pending_ipv6s.lock().await.remove(&ipv6);
+                }
+            }
         }
     }
-
-    Ok(())
 }
 
 /// Exchange identity (IPv6 + ML-DSA public key) over an encrypted transport.
-///
-/// Message format: [IPv6(16) + ML-DSA-87 pubkey(2592)] = 2608 bytes.
-///
-/// If `is_responder` is true, sends first then receives.
-/// If `is_responder` is false, receives first then sends.
-///
-/// Returns the peer's (IPv6, ML-DSA public key).
 async fn exchange_identity(
     socket: &UdpSocket,
-    transport: &mut crate::transport::PqTransport,
-    our_ipv6: &std::net::Ipv6Addr,
+    transport: &mut PqTransport,
+    our_ipv6: &Ipv6Addr,
     our_pubkey: &[u8],
     peer_addr: SocketAddr,
     is_responder: bool,
-) -> Result<(std::net::Ipv6Addr, Vec<u8>), NodeError> {
-    const IDENTITY_SIZE: usize = 16 + 2592; // IPv6 + ML-DSA-87 pubkey
+) -> Result<(Ipv6Addr, Vec<u8>), NodeError> {
+    const IDENTITY_SIZE: usize = 16 + 2592;
+    const BUFFER_SIZE: usize = 8192; // Generous buffer for Noise/ChaCha20 overhead
 
     let mut buf = vec![0u8; 65535];
-    let mut send_buf = vec![0u8; IDENTITY_SIZE + 64];
+    let mut send_buf = vec![0u8; BUFFER_SIZE];
 
-    // Build our identity message
     let mut identity_msg = Vec::with_capacity(IDENTITY_SIZE);
     identity_msg.extend_from_slice(&our_ipv6.octets());
     identity_msg.extend_from_slice(our_pubkey);
 
     async fn send_identity(
         socket: &UdpSocket,
-        transport: &mut crate::transport::PqTransport,
+        transport: &mut PqTransport,
         msg: &[u8],
         send_buf: &mut [u8],
         peer_addr: SocketAddr,
@@ -535,10 +893,9 @@ async fn exchange_identity(
 
     async fn recv_identity(
         socket: &UdpSocket,
-        transport: &mut crate::transport::PqTransport,
+        transport: &mut PqTransport,
         buf: &mut [u8],
-        _peer_addr: SocketAddr,
-    ) -> Result<(std::net::Ipv6Addr, Vec<u8>), NodeError> {
+    ) -> Result<(Ipv6Addr, Vec<u8>), NodeError> {
         let (n, _src) = tokio::time::timeout(
             Duration::from_secs(5),
             socket.recv_from(buf),
@@ -547,7 +904,7 @@ async fn exchange_identity(
         .map_err(|_| NodeError::Timeout)?
         .map_err(|e: std::io::Error| NodeError::Io(e))?;
 
-        let mut dec_buf = vec![0u8; IDENTITY_SIZE + 64];
+        let mut dec_buf = vec![0u8; BUFFER_SIZE];
         let dn = transport
             .receive(&buf[..n], &mut dec_buf)
             .map_err(|e| NodeError::Transport(e.to_string()))?;
@@ -556,379 +913,19 @@ async fn exchange_identity(
             return Err(NodeError::HandshakeFailed("identity message too short".into()));
         }
 
-        let ipv6 = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&dec_buf[..16]).unwrap());
+        let ipv6 = Ipv6Addr::from(<[u8; 16]>::try_from(&dec_buf[..16]).unwrap());
         let pubkey = dec_buf[16..16 + 2592].to_vec();
         Ok((ipv6, pubkey))
     }
 
     if is_responder {
         send_identity(socket, transport, &identity_msg, &mut send_buf, peer_addr).await?;
-        recv_identity(socket, transport, &mut buf, peer_addr).await
+        recv_identity(socket, transport, &mut buf).await
     } else {
-        let result = recv_identity(socket, transport, &mut buf, peer_addr).await?;
+        let result = recv_identity(socket, transport, &mut buf).await?;
         send_identity(socket, transport, &identity_msg, &mut send_buf, peer_addr).await?;
         Ok(result)
     }
-}
-
-/// Configuration for an outgoing peer connection.
-#[derive(Debug, Clone)]
-pub struct PeerConfig {
-    /// Peer's socket address (IP:port).
-    pub addr: SocketAddr,
-    /// Peer's ML-KEM-1024 static public key.
-    pub kem_pubkey: Vec<u8>,
-}
-
-/// Connect to a peer and optionally add a TUN route.
-///
-/// This is the reusable connection logic used by both the `connect` CLI command
-/// and the `run` command's outgoing peer connections.
-///
-/// Returns after the encrypted channel is established and the peer is added
-/// to the routing table. Does NOT enter a keep-alive loop.
-pub async fn connect_to_peer(
-    node: Arc<Node>,
-    peer_addr: SocketAddr,
-    peer_kem_pubkey: &[u8],
-    tun_name: Option<&str>,
-) -> Result<(), NodeError> {
-    println!("  [{}] Connecting to {}...", now_str(), peer_addr);
-
-    // Phase 1: Send spray packet
-    let spray = SprayPacket::new(&node.keys.identity);
-    node.socket.send_to(&spray.to_bytes(), peer_addr).await?;
-
-    // Phase 2: Wait for cookie
-    let mut buf = [0u8; 65535];
-    let cookie = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (len, src) = node.socket.recv_from(&mut buf).await?;
-            if src != peer_addr {
-                continue;
-            }
-            if len >= 2 && buf[0] == 0xD1 && buf[1] == 0x02 {
-                return Ok(CookiePacket::from_bytes(&buf[..len]));
-            }
-        }
-    })
-    .await
-    .map_err(|_| NodeError::Timeout)?
-    .map_err(|e: std::io::Error| NodeError::Io(e))?
-    .map_err(|e| NodeError::Discovery(e.to_string()))?;
-
-    // Phase 3: Send fragmented key exchange
-    let payload = build_key_exchange_payload(&node.keys.identity, &cookie);
-    let fragments = fragment_payload(&payload, rand::random::<u16>());
-    for frag in &fragments {
-        node.socket.send_to(&frag.to_bytes(), peer_addr).await?;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    // Phase 4: PQ Noise handshake
-    let mut initiator = Initiator::new(
-        node.keys.static_key.clone(),
-        peer_kem_pubkey,
-    )
-    .map_err(|e| NodeError::Transport(e.to_string()))?;
-
-    let mut hs_buf = [0u8; 65535];
-    let n1 = initiator
-        .write_message_1(&mut hs_buf)
-        .map_err(|e| NodeError::Transport(e.to_string()))?;
-    node.socket.send_to(&hs_buf[..n1], peer_addr).await?;
-
-    // Wait for handshake message 2
-    let n2 = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (len, src) = node.socket.recv_from(&mut buf).await?;
-            if src == peer_addr && len > 0 && buf[0] != 0xD1 {
-                return Ok(len);
-            }
-        }
-    })
-    .await
-    .map_err(|_| NodeError::Timeout)?
-    .map_err(|e: std::io::Error| NodeError::Io(e))?;
-
-    let mut transport = initiator
-        .read_message_2_and_finalize(&buf[..n2])
-        .map_err(|e| NodeError::HandshakeFailed(e.to_string()))?;
-
-    // Exchange identity (IPv6 + ML-DSA pubkey) over encrypted channel
-    let (peer_ipv6, peer_pubkey) = exchange_identity(
-        &node.socket,
-        &mut transport,
-        &node.ipv6(),
-        &node.keys.identity.public_key(),
-        peer_addr,
-        false, // initiator: receive first, then send
-    )
-    .await?;
-
-    println!("  [{}] Connected to {} (IPv6: {})", now_str(), peer_addr, peer_ipv6);
-
-    // Add peer to routing table
-    let info = PeerInfo {
-        ipv6: peer_ipv6,
-        endpoint: peer_addr,
-        public_key: peer_pubkey,
-    };
-    node.peer_table.add_peer(info, transport).await;
-
-    // Add TUN route if requested
-    if let Some(name) = tun_name {
-        if let Err(e) = add_tun_route(name, &peer_ipv6) {
-            println!("  [{}] Failed to add route: {}", now_str(), e);
-        } else {
-            println!("  [{}] Route added for {}", now_str(), peer_ipv6);
-        }
-    }
-
-    Ok(())
-}
-
-/// Run a full connettilo node: TUN device + discovery + data plane.
-///
-/// This combines:
-/// - TUN interface creation and configuration
-/// - Discovery responder (spray, cookie, key exchange)
-/// - PQ Noise handshake handling
-/// - Data plane: TUN ↔ UDP packet forwarding through encrypted transports
-/// - Outgoing connections to specified peers
-/// - Automatic TUN route addition for connected peers
-///
-/// Requires root or CAP_NET_ADMIN for TUN device creation.
-#[cfg(target_os = "linux")]
-pub async fn run(node: Arc<Node>, peers: Vec<PeerConfig>, spray_interval_secs: u64, enable_spray: bool, subnets: &[&str]) -> Result<(), NodeError> {
-    println!("connettilo run");
-    println!("  IPv6:       {}", node.ipv6());
-    println!("  Port:       {}", node.port);
-    println!();
-
-    // Step 1: Create TUN device
-    println!("  [{}] Creating TUN device...", now_str());
-    let tun_config = TunConfig::new("connettilo0", node.ipv6());
-    let tun_manager = TunManager::new(tun_config);
-    let mut tun = match tun_manager.create() {
-        Ok(t) => {
-            println!("  [{}] TUN device created: {}", now_str(), t.name());
-            t
-        }
-        Err(e) => {
-            println!("  [{}] Failed to create TUN: {}", now_str(), e);
-            println!();
-            println!("  TUN device creation requires root. Try:");
-            println!("    sudo {}", std::env::args().collect::<Vec<_>>().join(" "));
-            return Err(NodeError::Nat(e.to_string()));
-        }
-    };
-
-    let tun_name = tun.name().to_string();
-    let mtu = tun.mtu() as usize;
-    println!("  [{}] MTU: {}", now_str(), mtu);
-    println!();
-
-    // Step 2: Start spray sender for automatic peer discovery (default)
-    if enable_spray {
-        println!("  [{}] Starting spray sender (interval: {}s)...", now_str(), spray_interval_secs);
-        let spray_sender = SpraySender::new(
-            Arc::clone(&node.socket),
-            Arc::new(node.keys.identity.clone()),
-            node.port,
-            Duration::from_secs(spray_interval_secs),
-            subnets,
-        );
-        println!("  [{}] Spray targets: {} addresses", now_str(), spray_sender.targets().len());
-        tokio::spawn(async move {
-            spray_sender.run().await;
-        });
-        println!();
-    }
-
-    // Step 3: Connect to specified peers (outgoing, optional)
-    for peer_config in &peers {
-        println!("  [{}] Connecting to peer {}...", now_str(), peer_config.addr);
-        let node_clone = Arc::clone(&node);
-        let tun_name_clone = tun_name.clone();
-        let peer_addr = peer_config.addr;
-        let peer_kem = peer_config.kem_pubkey.clone();
-        tokio::spawn(async move {
-            if let Err(e) = connect_to_peer(node_clone, peer_addr, &peer_kem, Some(&tun_name_clone)).await {
-                println!("  [{}] Failed to connect to {}: {}", now_str(), peer_addr, e);
-            }
-        });
-    }
-
-    if !peers.is_empty() {
-        println!();
-    }
-
-    println!("  [{}] Starting data plane...", now_str());
-    println!();
-
-    // Step 3: Shared state for the data plane
-    let discovery = Arc::new(DiscoveryResponder::new(Arc::clone(&node.socket)));
-    let pending: Arc<Mutex<HashMap<SocketAddr, PendingHandshake>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-
-    // Channel for packets from UDP to TUN
-    let (tun_tx, mut tun_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(100);
-
-    // Step 4: UDP → TUN task (inbound packets)
-    let node_udp = Arc::clone(&node);
-    let discovery_udp = Arc::clone(&discovery);
-    let pending_udp = Arc::clone(&pending);
-    let tun_tx_udp = tun_tx.clone();
-    let tun_name_udp = tun_name.clone();
-    let udp_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 65535];
-        loop {
-            let (len, source) = match node_udp.socket.recv_from(&mut buf).await {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            let data = &buf[..len];
-
-            if data.is_empty() {
-                continue;
-            }
-
-            // Discovery packet?
-            if data[0] == 0xD1 {
-                if let Ok(action) = discovery_udp.handle_packet(data, source).await {
-                    match action {
-                        DiscoveryAction::CookieSent { .. } => {
-                            println!("  [{}] Spray from {} -> cookie sent", now_str(), source);
-                        }
-                        DiscoveryAction::FragmentReceived => {}
-                        DiscoveryAction::IdentityVerified {
-                            public_key,
-                            ipv6,
-                            ..
-                        } => {
-                            println!("  [{}] Identity verified: {} ({})", now_str(), ipv6, source);
-                            if let Ok(responder) = Responder::new(node_udp.keys.static_key.clone()) {
-                                let info = PeerInfo {
-                                    ipv6,
-                                    endpoint: source,
-                                    public_key,
-                                };
-                                let mut p = pending_udp.lock().await;
-                                p.insert(source, PendingHandshake { peer_info: info, responder });
-                                println!("  [{}] Awaiting handshake from {}", now_str(), source);
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // Check pending handshake
-            let mut p = pending_udp.lock().await;
-            if let Some(pending_hs) = p.remove(&source) {
-                let PendingHandshake { peer_info, mut responder } = pending_hs;
-                if responder.read_message_1(data).is_ok() {
-                    let mut hs_buf = vec![0u8; 65535];
-                    if let Ok((n2, mut transport)) = responder.write_message_2_and_finalize(&mut hs_buf) {
-                        drop(p);
-                        let _ = node_udp.socket.send_to(&hs_buf[..n2], source).await;
-                        println!("  [{}] Handshake msg 2 sent to {}", now_str(), source);
-
-                        // Exchange identity (IPv6 + ML-DSA pubkey)
-                        match exchange_identity(
-                            &node_udp.socket,
-                            &mut transport,
-                            &node_udp.ipv6(),
-                            &node_udp.keys.identity.public_key(),
-                            source,
-                            true, // responder: send first, then receive
-                        ).await {
-                            Ok((peer_ipv6, peer_pubkey)) => {
-                                println!("  [{}] Handshake complete! Peer: {}", now_str(), peer_ipv6);
-                                let info = PeerInfo {
-                                    ipv6: peer_ipv6,
-                                    endpoint: source,
-                                    public_key: peer_pubkey,
-                                };
-                                node_udp.peer_table.add_peer(info, transport).await;
-                                // Add TUN route for this peer
-                                if let Err(e) = add_tun_route(&tun_name_udp, &peer_ipv6) {
-                                    println!("  [{}] Failed to add route: {}", now_str(), e);
-                                } else {
-                                    println!("  [{}] Route added for {}", now_str(), peer_ipv6);
-                                }
-                                println!("  [{}] Peer added to routing table", now_str());
-                            }
-                            Err(e) => {
-                                println!("  [{}] Identity exchange failed: {}", now_str(), e);
-                            }
-                        }
-                    }
-                } else {
-                    p.insert(source, PendingHandshake { peer_info, responder });
-                }
-                continue;
-            }
-            drop(p);
-
-            // Established peer? Route inbound
-            let peers = node_udp.peer_table.all_peers().await;
-            if peers.iter().any(|p| p.endpoint == source) {
-                match node_udp.router.route_inbound(source, data).await {
-                    Ok(plaintext) => {
-                        let _ = tun_tx_udp.send(plaintext).await;
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-    });
-
-    // Step 5: TUN task (handles both read from TUN and write to TUN)
-    let node_tun = Arc::clone(&node);
-    let tun_task = tokio::spawn(async move {
-        let mut read_buf = vec![0u8; mtu + 64];
-        loop {
-            tokio::select! {
-                // Read from TUN → route outbound → send via UDP
-                result = tun.read(&mut read_buf) => {
-                    match result {
-                        Ok(n) => {
-                            let packet = &read_buf[..n];
-                            match node_tun.router.route_outbound(packet).await {
-                                Ok(Some((endpoint, encrypted))) => {
-                                    let _ = node_tun.socket.send_to(&encrypted, endpoint).await;
-                                }
-                                Ok(None) => {}
-                                Err(_) => {}
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                // Write to TUN ← from channel (inbound packets from peers)
-                Some(packet) = tun_rx.recv() => {
-                    let _ = tun.write(&packet).await;
-                }
-            }
-        }
-    });
-
-    println!("  [{}] Data plane running. Press Ctrl+C to stop.", now_str());
-
-    // Wait for any task to finish
-    tokio::select! {
-        _ = udp_task => {},
-        _ = tun_task => {},
-    }
-
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub async fn run(_node: Arc<Node>, _peers: Vec<PeerConfig>, _spray_interval_secs: u64, _enable_spray: bool, _subnets: &[&str]) -> Result<(), NodeError> {
-    Err(NodeError::Nat("TUN device only supported on Linux".into()))
 }
 
 fn now_str() -> String {

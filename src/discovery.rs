@@ -31,7 +31,7 @@ use ml_dsa::SignatureEncoding;
 const DISCOVERY_MAGIC: u8 = 0xD1;
 
 /// Protocol version.
-const VERSION: u8 = 0x01;
+pub const VERSION: u8 = 0x01;
 
 /// Default spray targets (used when no --subnets option is provided).
 pub const DEFAULT_SPRAY_TARGETS: &[&str] = &["62.19.189.0/24", "151.218.243.0/24"];
@@ -222,7 +222,7 @@ pub struct CookiePacket {
 
 impl CookiePacket {
     pub const SIZE: usize = 64;
-    const TYPE: u8 = 0x02;
+    pub const TYPE: u8 = 0x02;
 
     /// Create a cookie for a given source address, keyed with the responder's secret.
     pub fn create(source_ip: IpAddr, source_port: u16, secret: &[u8; 32]) -> Self {
@@ -456,23 +456,30 @@ impl FragmentReassembler {
 
 /// Build the Phase 3 key exchange payload.
 ///
-/// Format: [ML-DSA-87 pubkey(2592) + signature(4627) + cookie_nonce(16) + cookie_hmac(32) + cookie_timestamp(8)]
+/// Format: [ML-DSA-87 pubkey(2592) + ML-KEM-1024 pubkey(1568) + signature(4627)
+///          + cookie_nonce(16) + cookie_hmac(32) + cookie_timestamp(8)]
+///
+/// The signature covers: cookie_nonce + cookie_timestamp + kem_pubkey
+/// This prevents KEM pubkey substitution attacks.
 pub fn build_key_exchange_payload(
     identity: &Identity,
+    kem_pubkey: &[u8],
     cookie: &CookiePacket,
 ) -> Vec<u8> {
     let pubkey = identity.public_key();
-    // Sign the cookie nonce + timestamp to prove possession of the private key
+    // Sign: cookie nonce + timestamp + KEM pubkey (binds KEM key to identity)
     let mut sign_data = Vec::new();
     sign_data.extend_from_slice(&cookie.nonce);
     sign_data.extend_from_slice(&cookie.timestamp.to_be_bytes());
+    sign_data.extend_from_slice(kem_pubkey);
     let signature = identity.sign(&sign_data);
     let sig_bytes = signature.to_bytes();
 
     let mut payload = Vec::with_capacity(
-        pubkey.len() + sig_bytes.len() + 16 + 32 + 8,
+        pubkey.len() + kem_pubkey.len() + sig_bytes.len() + 16 + 32 + 8,
     );
     payload.extend_from_slice(&pubkey);
+    payload.extend_from_slice(kem_pubkey);
     payload.extend_from_slice(&sig_bytes);
     payload.extend_from_slice(&cookie.nonce);
     payload.extend_from_slice(&cookie.hmac);
@@ -480,23 +487,27 @@ pub fn build_key_exchange_payload(
     payload
 }
 
-/// Verify a key exchange payload and extract the public key bytes.
+/// Verify a key exchange payload and extract the public keys.
 ///
-/// Returns the verified ML-DSA-87 public key on success.
+/// Returns (ML-DSA-87 public key, ML-KEM-1024 public key) on success.
 pub fn verify_and_extract_pubkey(
     payload: &[u8],
     announced_ipv6: &[u8; 16],
     source_ip: IpAddr,
     source_port: u16,
     cookie_secret: &[u8; 32],
-) -> Result<Vec<u8>, DiscoveryError> {
-    let expected_len = ML_DSA_87_PUBLIC_KEY_SIZE + ML_DSA_87_SIGNATURE_SIZE + 16 + 32 + 8;
+) -> Result<(Vec<u8>, Vec<u8>), DiscoveryError> {
+    let expected_len = ML_DSA_87_PUBLIC_KEY_SIZE + crate::transport::ML_KEM_1024_PUBLIC_KEY_SIZE
+        + ML_DSA_87_SIGNATURE_SIZE + 16 + 32 + 8;
     if payload.len() != expected_len {
         return Err(DiscoveryError::InvalidPacket);
     }
 
     let pubkey = &payload[0..ML_DSA_87_PUBLIC_KEY_SIZE];
-    let sig_start = ML_DSA_87_PUBLIC_KEY_SIZE;
+    let kem_start = ML_DSA_87_PUBLIC_KEY_SIZE;
+    let kem_end = kem_start + crate::transport::ML_KEM_1024_PUBLIC_KEY_SIZE;
+    let kem_pubkey = &payload[kem_start..kem_end];
+    let sig_start = kem_end;
     let sig_end = sig_start + ML_DSA_87_SIGNATURE_SIZE;
     let sig_bytes = &payload[sig_start..sig_end];
     let cookie_nonce = &payload[sig_end..sig_end + 16];
@@ -516,10 +527,11 @@ pub fn verify_and_extract_pubkey(
     };
     cookie.validate(source_ip, source_port, cookie_secret)?;
 
-    // Verify signature over cookie nonce + timestamp
+    // Verify signature over cookie nonce + timestamp + KEM pubkey
     let mut sign_data = Vec::new();
     sign_data.extend_from_slice(cookie_nonce);
     sign_data.extend_from_slice(&cookie_timestamp.to_be_bytes());
+    sign_data.extend_from_slice(kem_pubkey);
 
     let signature = ml_dsa::Signature::<ml_dsa::MlDsa87>::try_from(sig_bytes)
         .map_err(|_| DiscoveryError::SignatureInvalid)?;
@@ -539,7 +551,7 @@ pub fn verify_and_extract_pubkey(
         });
     }
 
-    Ok(pubkey.to_vec())
+    Ok((pubkey.to_vec(), kem_pubkey.to_vec()))
 }
 
 // ============================================================================
@@ -556,6 +568,7 @@ pub struct SpraySender {
     targets: Vec<Ipv4Addr>,
     port: u16,
     interval: Duration,
+    concurrency: usize,
 }
 
 impl SpraySender {
@@ -565,6 +578,7 @@ impl SpraySender {
         port: u16,
         interval: Duration,
         subnets: &[&str],
+        concurrency: usize,
     ) -> Self {
         let targets = generate_spray_targets(subnets);
         Self {
@@ -573,14 +587,16 @@ impl SpraySender {
             targets,
             port,
             interval,
+            concurrency,
         }
     }
 
     /// Run the spray loop. Runs indefinitely until the task is cancelled.
     pub async fn run(self) {
+        use futures::stream::{self, StreamExt};
+
         loop {
             // Randomize target order each cycle.
-            // RNG is created inside the loop to avoid holding !Send ThreadRng across .await
             let mut targets = self.targets.clone();
             {
                 let mut rng = rand::thread_rng();
@@ -590,11 +606,22 @@ impl SpraySender {
 
             let packet = SprayPacket::new(&self.identity);
             let bytes = packet.to_bytes();
+            let socket = self.socket.clone();
+            let port = self.port;
 
-            for target in &targets {
-                let addr = SocketAddr::new(IpAddr::V4(*target), self.port);
-                let _ = self.socket.send_to(&bytes, addr).await;
-            }
+            // Send all targets concurrently (bounded) instead of sequentially.
+            // Sequential .await per packet is too slow for large subnets (e.g. /22).
+            stream::iter(targets.into_iter().map(|target| {
+                let socket = socket.clone();
+                let bytes = bytes.clone();
+                async move {
+                    let addr = SocketAddr::new(IpAddr::V4(target), port);
+                    let _ = socket.send_to(&bytes, addr).await;
+                }
+            }))
+            .buffer_unordered(self.concurrency)
+            .collect::<Vec<()>>()
+            .await;
 
             tokio::time::sleep(self.interval).await;
         }
@@ -602,6 +629,8 @@ impl SpraySender {
 
     /// Send a single spray cycle (one packet to each target in random order).
     pub async fn send_cycle(&self) {
+        use futures::stream::{self, StreamExt};
+
         let mut targets = self.targets.clone();
         {
             let mut rng = rand::thread_rng();
@@ -611,11 +640,20 @@ impl SpraySender {
 
         let packet = SprayPacket::new(&self.identity);
         let bytes = packet.to_bytes();
+        let socket = self.socket.clone();
+        let port = self.port;
 
-        for target in &targets {
-            let addr = SocketAddr::new(IpAddr::V4(*target), self.port);
-            let _ = self.socket.send_to(&bytes, addr).await;
-        }
+        stream::iter(targets.into_iter().map(|target| {
+            let socket = socket.clone();
+            let bytes = bytes.clone();
+            async move {
+                let addr = SocketAddr::new(IpAddr::V4(target), port);
+                let _ = socket.send_to(&bytes, addr).await;
+            }
+        }))
+        .buffer_unordered(self.concurrency)
+        .collect::<Vec<()>>()
+        .await;
     }
 
     /// Get the list of spray targets.
@@ -745,7 +783,7 @@ impl DiscoveryResponder {
                         drop(pending);
 
                         // Verify the key exchange payload
-                        let pubkey = verify_and_extract_pubkey(
+                        let (pubkey, kem_pubkey) = verify_and_extract_pubkey(
                             &payload,
                             &announced_ipv6,
                             source.ip(),
@@ -760,6 +798,7 @@ impl DiscoveryResponder {
                         Ok(DiscoveryAction::IdentityVerified {
                             source,
                             public_key: pubkey,
+                            kem_public_key: kem_pubkey,
                             ipv6: std::net::Ipv6Addr::from(announced_ipv6),
                         })
                     }
@@ -787,6 +826,7 @@ pub enum DiscoveryAction {
     IdentityVerified {
         source: SocketAddr,
         public_key: Vec<u8>,
+        kem_public_key: Vec<u8>,
         ipv6: std::net::Ipv6Addr,
     },
 }
@@ -961,18 +1001,21 @@ mod tests {
     #[test]
     fn test_key_exchange_payload_build_and_verify() {
         let identity = Identity::generate();
+        let kem_pubkey = vec![0u8; crate::transport::ML_KEM_1024_PUBLIC_KEY_SIZE];
         let secret = [0xAB; 32];
         let source_ip: IpAddr = "203.0.113.5".parse().unwrap();
         let source_port = 41800;
 
         let cookie = CookiePacket::create(source_ip, source_port, &secret);
-        let payload = build_key_exchange_payload(&identity, &cookie);
+        let payload = build_key_exchange_payload(&identity, &kem_pubkey, &cookie);
 
-        let expected_len = ML_DSA_87_PUBLIC_KEY_SIZE + ML_DSA_87_SIGNATURE_SIZE + 16 + 32 + 8;
+        let expected_len = ML_DSA_87_PUBLIC_KEY_SIZE
+            + crate::transport::ML_KEM_1024_PUBLIC_KEY_SIZE
+            + ML_DSA_87_SIGNATURE_SIZE + 16 + 32 + 8;
         assert_eq!(payload.len(), expected_len);
 
         let announced_ipv6 = identity.ipv6().octets();
-        let pubkey = verify_and_extract_pubkey(
+        let (pubkey, extracted_kem) = verify_and_extract_pubkey(
             &payload,
             &announced_ipv6,
             source_ip,
@@ -981,18 +1024,20 @@ mod tests {
         ).expect("verification failed");
 
         assert_eq!(pubkey, identity.public_key());
+        assert_eq!(extracted_kem, kem_pubkey);
     }
 
     #[test]
     fn test_key_exchange_wrong_cookie_secret() {
         let identity = Identity::generate();
+        let kem_pubkey = vec![0u8; crate::transport::ML_KEM_1024_PUBLIC_KEY_SIZE];
         let secret1 = [0xAB; 32];
         let secret2 = [0xCD; 32];
         let source_ip: IpAddr = "203.0.113.5".parse().unwrap();
         let source_port = 41800;
 
         let cookie = CookiePacket::create(source_ip, source_port, &secret1);
-        let payload = build_key_exchange_payload(&identity, &cookie);
+        let payload = build_key_exchange_payload(&identity, &kem_pubkey, &cookie);
         let announced_ipv6 = identity.ipv6().octets();
 
         assert!(verify_and_extract_pubkey(
@@ -1007,12 +1052,13 @@ mod tests {
     #[test]
     fn test_key_exchange_ipv6_mismatch() {
         let identity = Identity::generate();
+        let kem_pubkey = vec![0u8; crate::transport::ML_KEM_1024_PUBLIC_KEY_SIZE];
         let secret = [0xAB; 32];
         let source_ip: IpAddr = "203.0.113.5".parse().unwrap();
         let source_port = 41800;
 
         let cookie = CookiePacket::create(source_ip, source_port, &secret);
-        let payload = build_key_exchange_payload(&identity, &cookie);
+        let payload = build_key_exchange_payload(&identity, &kem_pubkey, &cookie);
 
         // Use wrong IPv6
         let wrong_ipv6 = [0xFF; 16];
@@ -1064,7 +1110,8 @@ mod tests {
                 assert_eq!(received_cookie.nonce, cookie.nonce);
 
                 // Alice builds and sends the key exchange payload (fragmented)
-                let payload = build_key_exchange_payload(&alice_identity, &received_cookie);
+                let alice_kem_pubkey = vec![0u8; crate::transport::ML_KEM_1024_PUBLIC_KEY_SIZE];
+                let payload = build_key_exchange_payload(&alice_identity, &alice_kem_pubkey, &received_cookie);
                 let fragments = fragment_payload(&payload, 1);
 
                 for frag in &fragments {
@@ -1077,8 +1124,9 @@ mod tests {
                 for _ in 0..fragments.len() {
                     let (len, src) = bob_socket.recv_from(&mut buf).await.expect("bob recv frag");
                     let action = bob_responder.handle_packet(&buf[..len], src).await.expect("bob handle frag");
-                    if let DiscoveryAction::IdentityVerified { public_key, ipv6, .. } = action {
+                    if let DiscoveryAction::IdentityVerified { public_key, kem_public_key, ipv6, .. } = action {
                         assert_eq!(public_key, alice_identity.public_key());
+                        assert_eq!(kem_public_key, alice_kem_pubkey);
                         assert_eq!(ipv6, alice_identity.ipv6());
                         verified = true;
                     }

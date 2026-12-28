@@ -30,8 +30,8 @@ fi
 
 # Step 1: Generate identities
 echo "--- Step 1: Key generation ---"
-$BIN keygen --out "$ALICE_DIR" > /dev/null 2>&1
-$BIN keygen --out "$BOB_DIR" > /dev/null 2>&1
+$BIN --keys "$ALICE_DIR" keygen > /dev/null 2>&1
+$BIN --keys "$BOB_DIR" keygen > /dev/null 2>&1
 ALICE_IPV6=$($BIN --keys "$ALICE_DIR" show 2>/dev/null | grep 'IPv6:' | awk '{print $2}')
 BOB_IPV6=$($BIN --keys "$BOB_DIR" show 2>/dev/null | grep 'IPv6:' | awk '{print $2}')
 BOB_KEM=$(cat "$BOB_DIR/connettilo.kem.pub" | xxd -p | tr -d '\n')
@@ -54,8 +54,8 @@ echo ""
 
 # Step 3: Alice connects to Bob
 echo "--- Step 3: Alice connecting to Bob ---"
-$BIN --keys "$ALICE_DIR" connect 127.0.0.1 --port 41801 \
-    --kem-key "$BOB_KEM" --local-port 41800 > "$CONNECT_LOG" 2>&1 &
+$BIN --keys "$ALICE_DIR" connect 127.0.0.1 --peer-port 41801 \
+    --kem-key "$BOB_KEM" --port 41800 > "$CONNECT_LOG" 2>&1 &
 CONNECT_PID=$!
 sleep 6
 

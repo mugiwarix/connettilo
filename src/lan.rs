@@ -40,6 +40,8 @@ pub struct PeerInfo {
     pub endpoint: SocketAddr,
     /// The peer's ML-DSA-87 public key.
     pub public_key: Vec<u8>,
+    /// The peer's ML-KEM-1024 static public key.
+    pub kem_public_key: Vec<u8>,
 }
 
 /// A connected peer with an active encrypted transport.
@@ -575,6 +577,7 @@ mod tests {
             ipv6,
             endpoint,
             public_key: vec![0u8; 2592],
+            kem_public_key: vec![0u8; 1568],
         };
 
         let (transport, _) = create_transport_pair().await;
@@ -610,6 +613,7 @@ mod tests {
                     ipv6: bob_ipv6,
                     endpoint: bob_endpoint,
                     public_key: bob_identity.public_key(),
+                    kem_public_key: vec![0u8; 1568],
                 },
                 alice_transport,
             )
@@ -674,6 +678,7 @@ mod tests {
                     ipv6: bob_ipv6,
                     endpoint: bob_endpoint,
                     public_key: bob_identity.public_key(),
+                    kem_public_key: vec![0u8; 1568],
                 },
                 alice_transport,
             )
@@ -689,6 +694,7 @@ mod tests {
                     ipv6: alice_ipv6,
                     endpoint: alice_endpoint,
                     public_key: alice_identity.public_key(),
+                    kem_public_key: vec![0u8; 1568],
                 },
                 bob_transport,
             )
