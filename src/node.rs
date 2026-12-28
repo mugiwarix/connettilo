@@ -3,11 +3,13 @@
 //! Ties together all modules (identity, transport, nat, discovery, lan)
 //! into a running connettilo node.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
 
 use crate::discovery::{
     build_key_exchange_payload, fragment_payload, CookiePacket, DiscoveryAction,
@@ -18,7 +20,7 @@ use crate::lan::{LanRouter, PeerInfo, PeerTable};
 use crate::nat::NatTraversal;
 use crate::transport::{
     generate_static_keypair, static_keypair_from_bytes, static_public_key_bytes,
-    static_secret_key_bytes, Initiator, StaticKeyPair,
+    static_secret_key_bytes, Initiator, Responder, StaticKeyPair,
 };
 use thiserror::Error;
 
@@ -159,7 +161,14 @@ impl Node {
     }
 }
 
-/// Run as a responder: listen for spray packets and handle discovery.
+/// A pending handshake: identity verified, waiting for Noise handshake msg 1.
+struct PendingHandshake {
+    peer_info: PeerInfo,
+    responder: Responder,
+}
+
+/// Run as a responder: listen for spray packets, handle discovery, and
+/// complete PQ Noise handshakes with verified peers.
 pub async fn serve(node: Arc<Node>) -> Result<(), NodeError> {
     println!("connettilo serve");
     println!("  IPv6:       {}", node.ipv6());
@@ -171,58 +180,163 @@ pub async fn serve(node: Arc<Node>) -> Result<(), NodeError> {
     println!("  {}", hex::encode(&node.static_public_key()[..32]));
     println!("  ...");
     println!();
-    println!("Listening for spray packets...");
+    println!("Listening...");
 
-    let responder = Arc::new(DiscoveryResponder::new(Arc::clone(&node.socket)));
+    let discovery = Arc::new(DiscoveryResponder::new(Arc::clone(&node.socket)));
+    let pending: Arc<Mutex<HashMap<SocketAddr, PendingHandshake>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let mut buf = [0u8; 65535];
 
     loop {
         let (len, source) = node.socket.recv_from(&mut buf).await?;
         let data = &buf[..len];
 
-        // Check if this is a discovery packet
-        if data.is_empty() || data[0] != 0xD1 {
-            // Not a discovery packet - could be NAT control or transport data
-            // For now, ignore non-discovery packets
+        if data.is_empty() {
             continue;
         }
 
-        match responder.handle_packet(data, source).await {
-            Ok(DiscoveryAction::CookieSent { .. }) => {
-                println!("  [{}] Spray from {} -> cookie sent", now_str(), source);
-            }
-            Ok(DiscoveryAction::FragmentReceived) => {
-                // Fragment received, waiting for more
-            }
-            Ok(DiscoveryAction::IdentityVerified {
-                source,
-                public_key,
-                ipv6,
-            }) => {
-                println!(
-                    "  [{}] Identity verified: {} ({})",
-                    now_str(),
-                    ipv6,
-                    source
-                );
-                println!(
-                    "  [{}] Ready for PQ Noise handshake from {}",
-                    now_str(),
-                    source
-                );
-
-                // Register peer info (transport established after handshake)
-                let info = PeerInfo {
-                    ipv6,
-                    endpoint: source,
+        // Discovery packet?
+        if data[0] == 0xD1 {
+            match discovery.handle_packet(data, source).await {
+                Ok(DiscoveryAction::CookieSent { .. }) => {
+                    println!("  [{}] Spray from {} -> cookie sent", now_str(), source);
+                }
+                Ok(DiscoveryAction::FragmentReceived) => {}
+                Ok(DiscoveryAction::IdentityVerified {
+                    source,
                     public_key,
-                };
-                println!("  [{}] Peer registered: {}", now_str(), ipv6);
-                let _ = info;
+                    ipv6,
+                }) => {
+                    println!(
+                        "  [{}] Identity verified: {} ({})",
+                        now_str(),
+                        ipv6,
+                        source
+                    );
+
+                    // Create a Noise responder with our persistent static KEM key.
+                    // The initiator will send handshake msg 1 next.
+                    let responder = match Responder::new(node.keys.static_key.clone()) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            println!("  [{}] Handshake init failed: {}", now_str(), e);
+                            continue;
+                        }
+                    };
+
+                    let info = PeerInfo {
+                        ipv6,
+                        endpoint: source,
+                        public_key,
+                    };
+
+                    let mut p = pending.lock().await;
+                    p.insert(source, PendingHandshake {
+                        peer_info: info,
+                        responder,
+                    });
+                    println!("  [{}] Awaiting handshake from {}", now_str(), source);
+                }
+                Err(_) => {}
             }
-            Err(e) => {
-                // Ignore invalid packets silently
-                let _ = e;
+            continue;
+        }
+
+        // Check if this is from a pending handshake peer
+        let mut p = pending.lock().await;
+        if let Some(pending_hs) = p.remove(&source) {
+            let PendingHandshake { peer_info, mut responder } = pending_hs;
+
+            // This should be Noise handshake message 1
+            match responder.read_message_1(data) {
+                Ok(()) => {
+                    println!("  [{}] Handshake msg 1 from {}", now_str(), source);
+
+                    // Send handshake message 2 and finalize
+                    let mut hs_buf = [0u8; 65535];
+                    match responder.write_message_2_and_finalize(&mut hs_buf) {
+                        Ok((n2, transport)) => {
+                            drop(p); // Release lock before async send
+                            if let Err(e) = node.socket.send_to(&hs_buf[..n2], source).await {
+                                println!("  [{}] Failed to send msg 2: {}", now_str(), e);
+                                continue;
+                            }
+                            println!(
+                                "  [{}] Handshake msg 2 sent ({} bytes)",
+                                now_str(),
+                                n2
+                            );
+
+                            // Exchange IPv6 addresses over the encrypted channel.
+                            // Send our IPv6 as the first encrypted message.
+                            let mut transport = transport;
+                            let mut msg_buf = [0u8; 256];
+                            let our_ipv6 = node.ipv6().octets();
+                            match transport.send(&our_ipv6, &mut msg_buf) {
+                                Ok(n) => {
+                                    let _ = node.socket.send_to(&msg_buf[..n], source).await;
+                                }
+                                Err(e) => {
+                                    println!("  [{}] Failed to send IPv6: {}", now_str(), e);
+                                }
+                            }
+
+                            // Wait for peer's IPv6
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                node.socket.recv_from(&mut buf),
+                            )
+                            .await
+                            {
+                                Ok(Ok((n, src))) if src == source => {
+                                    let mut dec_buf = [0u8; 256];
+                                    if let Ok(dn) = transport.receive(&buf[..n], &mut dec_buf) {
+                                        if dn == 16 {
+                                            let peer_ipv6 =
+                                                std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&dec_buf[..16]).unwrap());
+                                            println!(
+                                                "  [{}] Handshake complete! Peer IPv6: {}",
+                                                now_str(),
+                                                peer_ipv6
+                                            );
+
+                                            // Update peer info with verified IPv6
+                                            let info = PeerInfo {
+                                                ipv6: peer_ipv6,
+                                                endpoint: source,
+                                                public_key: peer_info.public_key,
+                                            };
+                                            node.peer_table
+                                                .add_peer(info, transport)
+                                                .await;
+                                            println!(
+                                                "  [{}] Peer added to routing table",
+                                                now_str()
+                                            );
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    println!(
+                                        "  [{}] Timeout waiting for peer IPv6",
+                                        now_str()
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            println!("  [{}] Handshake finalize failed: {}", now_str(), e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("  [{}] Handshake msg 1 failed: {}", now_str(), e);
+                    // Put the responder back for retry
+                    p.insert(source, PendingHandshake {
+                        peer_info,
+                        responder,
+                    });
+                }
             }
         }
     }
@@ -269,7 +383,7 @@ pub async fn connect(
     println!("  [{}] Cookie received", now_str());
 
     // Phase 3: Send fragmented key exchange
-    println!("  [{}] Phase 3: Sending key exchange (fragmented)...", now_str());
+    println!("  [{}] Phase 3: Sending key exchange...", now_str());
     let payload = build_key_exchange_payload(&node.keys.identity, &cookie);
     let fragments = fragment_payload(&payload, rand::random::<u16>());
     println!("  [{}] Sending {} fragments...", now_str(), fragments.len());
@@ -277,17 +391,15 @@ pub async fn connect(
     for frag in &fragments {
         let frag_bytes = frag.to_bytes();
         node.socket.send_to(&frag_bytes, peer_addr).await?;
-        // Small delay between fragments to avoid overwhelming the receiver
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     println!("  [{}] Key exchange sent", now_str());
 
-    // Phase 4: PQ Noise handshake
+    // Phase 4: PQ Noise handshake (using our persistent static KEM key)
     println!("  [{}] Phase 4: PQ Noise handshake...", now_str());
 
-    // Create initiator handshake with peer's KEM static public key
     let mut initiator = Initiator::new(
-        generate_static_keypair().map_err(|e| NodeError::Transport(e.to_string()))?,
+        node.keys.static_key.clone(),
         peer_kem_pubkey,
     )
     .map_err(|e| NodeError::Transport(e.to_string()))?;
@@ -313,25 +425,60 @@ pub async fn connect(
     .map_err(|_| NodeError::Timeout)?
     .map_err(|e: std::io::Error| NodeError::Io(e))?;
 
-    let transport = initiator
+    let mut transport = initiator
         .read_message_2_and_finalize(&buf[..n2])
         .map_err(|e| NodeError::HandshakeFailed(e.to_string()))?;
 
-    println!("  [{}] Handshake complete! Encrypted channel established.", now_str());
+    println!("  [{}] Handshake complete!", now_str());
 
-    // Add peer to routing table
-    let peer_ipv6 = spray.ipv6_addr(); // This is OUR ipv6, need peer's
-    // In a real implementation, we'd get the peer's IPv6 from the key exchange
-    // For now, we'll note the connection is established
+    // Exchange IPv6 addresses over the encrypted channel.
+    // First, receive the peer's IPv6 (they send first as responder).
+    println!("  [{}] Exchanging IPv6 addresses...", now_str());
+
+    let (n, _src) = tokio::time::timeout(
+        Duration::from_secs(5),
+        node.socket.recv_from(&mut buf),
+    )
+    .await
+    .map_err(|_| NodeError::Timeout)?
+    .map_err(|e: std::io::Error| NodeError::Io(e))?;
+
+    let mut dec_buf = [0u8; 256];
+    let dn = transport
+        .receive(&buf[..n], &mut dec_buf)
+        .map_err(|e| NodeError::Transport(e.to_string()))?;
+
+    let peer_ipv6 = if dn == 16 {
+        std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&dec_buf[..16]).unwrap())
+    } else {
+        return Err(NodeError::HandshakeFailed("invalid IPv6 exchange".into()));
+    };
+
+    // Send our IPv6
+    let mut msg_buf = [0u8; 256];
+    let our_ipv6 = node.ipv6().octets();
+    let n = transport
+        .send(&our_ipv6, &mut msg_buf)
+        .map_err(|e| NodeError::Transport(e.to_string()))?;
+    node.socket.send_to(&msg_buf[..n], peer_addr).await?;
+
+    println!("  [{}] Peer IPv6: {}", now_str(), peer_ipv6);
     println!();
-    println!("Connected! Encrypted channel ready.");
+    println!("Connected! Encrypted channel established.");
+    println!("  Our IPv6:  {}", node.ipv6());
+    println!("  Peer IPv6: {}", peer_ipv6);
     println!("  Transport: PQ Noise_IK (ML-KEM-1024 + ChaCha20-Poly1305)");
 
-    // Keep the connection alive
+    // Add peer to routing table
+    let info = PeerInfo {
+        ipv6: peer_ipv6,
+        endpoint: peer_addr,
+        public_key: vec![], // ML-DSA pubkey would be exchanged separately
+    };
+    node.peer_table.add_peer(info, transport).await;
+
     println!();
     println!("Press Ctrl+C to disconnect.");
-    let _ = transport;
-    let _ = peer_ipv6;
 
     // Keep alive loop
     loop {
