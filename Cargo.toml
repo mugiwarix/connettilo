@@ -1,0 +1,26 @@
+[package]
+name = "connettilo"
+version = "0.1.0"
+edition = "2021"
+description = "Post-quantum encrypted P2P IPv6 LAN over NAT/CGNAT"
+license = "MIT"
+
+[dependencies]
+# Post-quantum crypto (FIPS 203/204)
+ml-dsa = { version = "0.1", features = ["getrandom", "alloc"] }
+ml-kem = "0.2"
+clatter = { version = "2", features = ["use-rust-crypto-ml-kem", "use-chacha20poly1305", "use-blake2", "getrandom", "std", "alloc"] }
+sha2 = "0.10"
+
+# Utilities
+hex = "0.4"
+rand = "0.8"
+thiserror = "2"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]

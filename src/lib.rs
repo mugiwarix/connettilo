@@ -1,0 +1,7 @@
+//! connettilo - Post-quantum encrypted P2P IPv6 LAN over NAT/CGNAT
+
+pub mod discovery;
+pub mod identity;
+pub mod lan;
+pub mod nat;
+pub mod transport;
