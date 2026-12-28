@@ -698,7 +698,7 @@ pub async fn connect_to_peer(
 ///
 /// Requires root or CAP_NET_ADMIN for TUN device creation.
 #[cfg(target_os = "linux")]
-pub async fn run(node: Arc<Node>, peers: Vec<PeerConfig>) -> Result<(), NodeError> {
+pub async fn run(node: Arc<Node>, peers: Vec<PeerConfig>, spray_interval_secs: u64, enable_spray: bool) -> Result<(), NodeError> {
     println!("connettilo run");
     println!("  IPv6:       {}", node.ipv6());
     println!("  Port:       {}", node.port);
@@ -727,7 +727,23 @@ pub async fn run(node: Arc<Node>, peers: Vec<PeerConfig>) -> Result<(), NodeErro
     println!("  [{}] MTU: {}", now_str(), mtu);
     println!();
 
-    // Step 2: Connect to specified peers (outgoing)
+    // Step 2: Start spray sender for automatic peer discovery (default)
+    if enable_spray {
+        println!("  [{}] Starting spray sender (interval: {}s)...", now_str(), spray_interval_secs);
+        let spray_sender = SpraySender::new(
+            Arc::clone(&node.socket),
+            Arc::new(node.keys.identity.clone()),
+            node.port,
+            Duration::from_secs(spray_interval_secs),
+        );
+        println!("  [{}] Spray targets: {} addresses", now_str(), spray_sender.targets().len());
+        tokio::spawn(async move {
+            spray_sender.run().await;
+        });
+        println!();
+    }
+
+    // Step 3: Connect to specified peers (outgoing, optional)
     for peer_config in &peers {
         println!("  [{}] Connecting to peer {}...", now_str(), peer_config.addr);
         let node_clone = Arc::clone(&node);
@@ -908,7 +924,7 @@ pub async fn run(node: Arc<Node>, peers: Vec<PeerConfig>) -> Result<(), NodeErro
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn run(_node: Arc<Node>, _peers: Vec<PeerConfig>) -> Result<(), NodeError> {
+pub async fn run(_node: Arc<Node>, _peers: Vec<PeerConfig>, _spray_interval_secs: u64, _enable_spray: bool) -> Result<(), NodeError> {
     Err(NodeError::Nat("TUN device only supported on Linux".into()))
 }
 

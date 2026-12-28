@@ -43,9 +43,17 @@ enum Commands {
         port: u16,
 
         /// Peer to connect to on startup: IP:PORT:KEM_PUBKEY_HEX
-        /// Can be specified multiple times.
+        /// Can be specified multiple times. Optional — spray discovery is the default.
         #[arg(long = "peer")]
         peers: Vec<String>,
+
+        /// Spray cycle interval in seconds for automatic peer discovery
+        #[arg(long, default_value = "30")]
+        spray_interval: u64,
+
+        /// Disable the spray sender (only accept incoming connections)
+        #[arg(long)]
+        no_spray: bool,
     },
 
     /// Connect to a specific peer
@@ -140,7 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             node::serve(node).await?;
         }
 
-        Commands::Run { port, peers } => {
+        Commands::Run { port, peers, spray_interval, no_spray } => {
             let keys = NodeKeys::load(&keys_dir)?;
             let node = Arc::new(Node::new(keys, port).await?);
 
@@ -179,7 +187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
 
-            node::run(node, peer_configs).await?;
+            node::run(node, peer_configs, spray_interval, !no_spray).await?;
         }
 
         Commands::Connect {

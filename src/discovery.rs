@@ -572,12 +572,15 @@ impl SpraySender {
 
     /// Run the spray loop. Runs indefinitely until the task is cancelled.
     pub async fn run(self) {
-        let mut rng = rand::thread_rng();
         loop {
-            // Randomize target order each cycle
+            // Randomize target order each cycle.
+            // RNG is created inside the loop to avoid holding !Send ThreadRng across .await
             let mut targets = self.targets.clone();
-            use rand::seq::SliceRandom;
-            targets.shuffle(&mut rng);
+            {
+                let mut rng = rand::thread_rng();
+                use rand::seq::SliceRandom;
+                targets.shuffle(&mut rng);
+            }
 
             let packet = SprayPacket::new(&self.identity);
             let bytes = packet.to_bytes();
@@ -593,10 +596,12 @@ impl SpraySender {
 
     /// Send a single spray cycle (one packet to each target in random order).
     pub async fn send_cycle(&self) {
-        let mut rng = rand::thread_rng();
         let mut targets = self.targets.clone();
-        use rand::seq::SliceRandom;
-        targets.shuffle(&mut rng);
+        {
+            let mut rng = rand::thread_rng();
+            use rand::seq::SliceRandom;
+            targets.shuffle(&mut rng);
+        }
 
         let packet = SprayPacket::new(&self.identity);
         let bytes = packet.to_bytes();
