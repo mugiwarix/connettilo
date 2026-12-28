@@ -98,8 +98,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         None => {
-            // Default: run the node
-            let keys = NodeKeys::load(&keys_dir)?;
+            // Default: run the node. Auto-generate identity if missing.
+            let keys = if keys_dir.join("connettilo.seed").exists() {
+                NodeKeys::load(&keys_dir)?
+            } else {
+                println!("No identity found — generating new one in {}", keys_dir.display());
+                let keys = NodeKeys::generate_and_save(&keys_dir)?;
+                println!("  IPv6: {}", keys.identity.ipv6());
+                println!("  ML-DSA pubkey (hex):");
+                println!("  {}", hex::encode(keys.identity.public_key()));
+                println!();
+                println!("Share this pubkey with peers so they can add you to their allowlist.");
+                println!();
+                keys
+            };
+
             let config = Config::load_or_default(&keys_dir)?;
 
             println!("connettilo node starting...");

@@ -12,8 +12,8 @@ concurrency: 64
 
 # Subnets to spray for peer discovery (CIDR notation)
 subnets:
-  - 10.27.201.0/24
-  - 151.218.236.0/22
+  - 10.0.0.0./24
+  - 192.168.0.0/24
 
 # Accepted ML-DSA-87 public keys (hex-encoded).
 # Only peers whose identity matches one of these keys are accepted.
