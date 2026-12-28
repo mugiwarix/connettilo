@@ -4,4 +4,5 @@ pub mod discovery;
 pub mod identity;
 pub mod lan;
 pub mod nat;
+pub mod node;
 pub mod transport;

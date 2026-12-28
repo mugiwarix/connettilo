@@ -203,6 +203,15 @@ impl NatTraversal {
         })
     }
 
+    /// Create a NAT traversal manager from an existing UDP socket.
+    pub fn from_socket(socket: Arc<UdpSocket>) -> Result<Self, NatError> {
+        let local_addr = socket.local_addr()?;
+        Ok(Self {
+            socket,
+            local_addr,
+        })
+    }
+
     /// Create a new NAT traversal manager on the default port.
     pub async fn bind_default() -> Result<Self, NatError> {
         Self::bind(SocketAddr::new(
