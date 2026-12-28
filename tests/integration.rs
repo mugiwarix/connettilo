@@ -330,7 +330,7 @@ async fn test_initiator_creation_with_wrong_kem_key() {
 /// Test spray target generation.
 #[test]
 fn test_spray_targets_count() {
-    let targets = connettilo::discovery::generate_spray_targets();
+    let targets = connettilo::discovery::generate_spray_targets(connettilo::discovery::DEFAULT_SPRAY_TARGETS);
     assert_eq!(
         targets.len(),
         508,

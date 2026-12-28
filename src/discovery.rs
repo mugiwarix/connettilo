@@ -33,8 +33,8 @@ const DISCOVERY_MAGIC: u8 = 0xD1;
 /// Protocol version.
 const VERSION: u8 = 0x01;
 
-/// Spray targets (decided): two /24 ranges.
-pub const SPRAY_TARGETS: &[&str] = &["62.19.189.0/24", "151.218.243.0/24"];
+/// Default spray targets (used when no --subnets option is provided).
+pub const DEFAULT_SPRAY_TARGETS: &[&str] = &["62.19.189.0/24", "151.218.243.0/24"];
 
 /// Default spray cycle interval (30 seconds).
 pub const DEFAULT_SPRAY_INTERVAL: Duration = Duration::from_secs(30);
@@ -96,10 +96,12 @@ pub enum DiscoveryError {
     Hash(String),
 }
 
-/// Generate all target IP addresses from the configured spray ranges.
-pub fn generate_spray_targets() -> Vec<Ipv4Addr> {
+/// Generate all target IP addresses from a list of CIDR subnets.
+///
+/// Skips network and broadcast addresses for each subnet.
+pub fn generate_spray_targets(subnets: &[&str]) -> Vec<Ipv4Addr> {
     let mut targets = Vec::new();
-    for cidr in SPRAY_TARGETS {
+    for cidr in subnets {
         let parts: Vec<&str> = cidr.split('/').collect();
         if parts.len() != 2 {
             continue;
@@ -112,6 +114,9 @@ pub fn generate_spray_targets() -> Vec<Ipv4Addr> {
             Ok(p) => p,
             Err(_) => continue,
         };
+        if prefix_len > 32 {
+            continue;
+        }
         let base_u32 = u32::from(base);
         let mask = if prefix_len == 0 { 0 } else { u32::MAX << (32 - prefix_len) };
         let network = base_u32 & mask;
@@ -559,8 +564,9 @@ impl SpraySender {
         identity: Arc<Identity>,
         port: u16,
         interval: Duration,
+        subnets: &[&str],
     ) -> Self {
-        let targets = generate_spray_targets();
+        let targets = generate_spray_targets(subnets);
         Self {
             socket,
             identity,
@@ -791,7 +797,7 @@ mod tests {
 
     #[test]
     fn test_generate_spray_targets() {
-        let targets = generate_spray_targets();
+        let targets = generate_spray_targets(DEFAULT_SPRAY_TARGETS);
         // Two /24 ranges, minus network and broadcast = 254 + 254 = 508
         assert_eq!(targets.len(), 508, "expected 508 targets, got {}", targets.len());
 

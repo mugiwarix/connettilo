@@ -449,10 +449,11 @@ pub async fn connect(
 }
 
 /// Run the spray sender to announce presence to target ranges.
-pub async fn discover(node: Arc<Node>, interval_secs: u64) -> Result<(), NodeError> {
+pub async fn discover(node: Arc<Node>, interval_secs: u64, subnets: &[&str]) -> Result<(), NodeError> {
     println!("connettilo discover");
     println!("  IPv6:     {}", node.ipv6());
     println!("  Interval: {}s", interval_secs);
+    println!("  Subnets:  {:?}", subnets);
     println!();
 
     let sender = SpraySender::new(
@@ -460,6 +461,7 @@ pub async fn discover(node: Arc<Node>, interval_secs: u64) -> Result<(), NodeErr
         Arc::new(node.keys.identity.clone()),
         node.port,
         Duration::from_secs(interval_secs),
+        subnets,
     );
 
     println!("Spray targets: {} addresses", sender.targets().len());
@@ -698,7 +700,7 @@ pub async fn connect_to_peer(
 ///
 /// Requires root or CAP_NET_ADMIN for TUN device creation.
 #[cfg(target_os = "linux")]
-pub async fn run(node: Arc<Node>, peers: Vec<PeerConfig>, spray_interval_secs: u64, enable_spray: bool) -> Result<(), NodeError> {
+pub async fn run(node: Arc<Node>, peers: Vec<PeerConfig>, spray_interval_secs: u64, enable_spray: bool, subnets: &[&str]) -> Result<(), NodeError> {
     println!("connettilo run");
     println!("  IPv6:       {}", node.ipv6());
     println!("  Port:       {}", node.port);
@@ -735,6 +737,7 @@ pub async fn run(node: Arc<Node>, peers: Vec<PeerConfig>, spray_interval_secs: u
             Arc::new(node.keys.identity.clone()),
             node.port,
             Duration::from_secs(spray_interval_secs),
+            subnets,
         );
         println!("  [{}] Spray targets: {} addresses", now_str(), spray_sender.targets().len());
         tokio::spawn(async move {
@@ -924,7 +927,7 @@ pub async fn run(node: Arc<Node>, peers: Vec<PeerConfig>, spray_interval_secs: u
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn run(_node: Arc<Node>, _peers: Vec<PeerConfig>, _spray_interval_secs: u64, _enable_spray: bool) -> Result<(), NodeError> {
+pub async fn run(_node: Arc<Node>, _peers: Vec<PeerConfig>, _spray_interval_secs: u64, _enable_spray: bool, _subnets: &[&str]) -> Result<(), NodeError> {
     Err(NodeError::Nat("TUN device only supported on Linux".into()))
 }
 

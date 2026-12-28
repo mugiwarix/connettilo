@@ -54,6 +54,11 @@ enum Commands {
         /// Disable the spray sender (only accept incoming connections)
         #[arg(long)]
         no_spray: bool,
+
+        /// Subnets to spray for peer discovery (CIDR notation, comma-separated)
+        /// Example: --subnets 10.0.0.0/24,192.168.1.0/24
+        #[arg(long, value_delimiter = ',')]
+        subnets: Vec<String>,
     },
 
     /// Connect to a specific peer
@@ -83,6 +88,11 @@ enum Commands {
         /// Spray cycle interval in seconds
         #[arg(short, long, default_value = "30")]
         interval: u64,
+
+        /// Subnets to spray (CIDR notation, comma-separated)
+        /// Example: --subnets 10.0.0.0/24,192.168.1.0/24
+        #[arg(long, value_delimiter = ',')]
+        subnets: Vec<String>,
     },
 
     /// Show node status and connected peers
@@ -148,7 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             node::serve(node).await?;
         }
 
-        Commands::Run { port, peers, spray_interval, no_spray } => {
+        Commands::Run { port, peers, spray_interval, no_spray, subnets } => {
             let keys = NodeKeys::load(&keys_dir)?;
             let node = Arc::new(Node::new(keys, port).await?);
 
@@ -187,7 +197,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
 
-            node::run(node, peer_configs, spray_interval, !no_spray).await?;
+            let subnet_refs: Vec<&str> = if subnets.is_empty() {
+                connettilo::discovery::DEFAULT_SPRAY_TARGETS.to_vec()
+            } else {
+                subnets.iter().map(|s| s.as_str()).collect()
+            };
+
+            node::run(node, peer_configs, spray_interval, !no_spray, &subnet_refs).await?;
         }
 
         Commands::Connect {
@@ -205,10 +221,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             node::connect(node, peer_ip, port, &kem_pubkey).await?;
         }
 
-        Commands::Discover { port, interval } => {
+        Commands::Discover { port, interval, subnets } => {
             let keys = NodeKeys::load(&keys_dir)?;
             let node = Arc::new(Node::new(keys, port).await?);
-            node::discover(node, interval).await?;
+            let subnet_refs: Vec<&str> = if subnets.is_empty() {
+                connettilo::discovery::DEFAULT_SPRAY_TARGETS.to_vec()
+            } else {
+                subnets.iter().map(|s| s.as_str()).collect()
+            };
+            node::discover(node, interval, &subnet_refs).await?;
         }
 
         Commands::Status { port } => {
