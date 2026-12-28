@@ -36,6 +36,13 @@ enum Commands {
         port: u16,
     },
 
+    /// Run a full node: TUN device + discovery + data plane (requires root)
+    Run {
+        /// UDP port to listen on
+        #[arg(short, long, default_value = "41800")]
+        port: u16,
+    },
+
     /// Connect to a specific peer
     Connect {
         /// Peer's IP address
@@ -126,6 +133,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let keys = NodeKeys::load(&keys_dir)?;
             let node = Arc::new(Node::new(keys, port).await?);
             node::serve(node).await?;
+        }
+
+        Commands::Run { port } => {
+            let keys = NodeKeys::load(&keys_dir)?;
+            let node = Arc::new(Node::new(keys, port).await?);
+            node::run(node).await?;
         }
 
         Commands::Connect {

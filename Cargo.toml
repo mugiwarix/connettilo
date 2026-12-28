@@ -20,6 +20,9 @@ thiserror = "2"
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 
+# TUN device (Linux)
+tun = { version = "0.7", features = ["async"] }
+
 # CLI
 clap = { version = "4", features = ["derive"] }
 

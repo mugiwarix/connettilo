@@ -16,7 +16,7 @@ use crate::discovery::{
     DiscoveryResponder, SprayPacket, SpraySender,
 };
 use crate::identity::Identity;
-use crate::lan::{LanRouter, PeerInfo, PeerTable};
+use crate::lan::{LanRouter, PeerInfo, PeerTable, TunConfig, TunManager};
 use crate::nat::NatTraversal;
 use crate::transport::{
     generate_static_keypair, static_keypair_from_bytes, static_public_key_bytes,
@@ -531,6 +531,208 @@ pub async fn status(node: &Node) -> Result<(), NodeError> {
     }
 
     Ok(())
+}
+
+/// Run a full connettilo node: TUN device + discovery + data plane.
+///
+/// This combines:
+/// - TUN interface creation and configuration
+/// - Discovery responder (spray, cookie, key exchange)
+/// - PQ Noise handshake handling
+/// - Data plane: TUN ↔ UDP packet forwarding through encrypted transports
+///
+/// Requires root or CAP_NET_ADMIN for TUN device creation.
+#[cfg(target_os = "linux")]
+pub async fn run(node: Arc<Node>) -> Result<(), NodeError> {
+    println!("connettilo run");
+    println!("  IPv6:       {}", node.ipv6());
+    println!("  Port:       {}", node.port);
+    println!();
+
+    // Step 1: Create TUN device
+    println!("  [{}] Creating TUN device...", now_str());
+    let tun_config = TunConfig::new("connettilo0", node.ipv6());
+    let tun_manager = TunManager::new(tun_config);
+    let mut tun = match tun_manager.create() {
+        Ok(t) => {
+            println!("  [{}] TUN device created: {}", now_str(), t.name());
+            t
+        }
+        Err(e) => {
+            println!("  [{}] Failed to create TUN: {}", now_str(), e);
+            println!();
+            println!("  TUN device creation requires root. Try:");
+            println!("    sudo {}", std::env::args().collect::<Vec<_>>().join(" "));
+            return Err(NodeError::Nat(e.to_string()));
+        }
+    };
+
+    let mtu = tun.mtu() as usize;
+    println!("  [{}] MTU: {}", now_str(), mtu);
+    println!();
+    println!("  [{}] Starting data plane...", now_str());
+    println!();
+
+    // Step 2: Shared state for the data plane
+    let discovery = Arc::new(DiscoveryResponder::new(Arc::clone(&node.socket)));
+    let pending: Arc<Mutex<HashMap<SocketAddr, PendingHandshake>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    // Channel for packets from UDP to TUN
+    let (tun_tx, mut tun_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(100);
+
+    // Step 3: UDP → TUN task (inbound packets)
+    let node_udp = Arc::clone(&node);
+    let discovery_udp = Arc::clone(&discovery);
+    let pending_udp = Arc::clone(&pending);
+    let tun_tx_udp = tun_tx.clone();
+    let udp_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let (len, source) = match node_udp.socket.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let data = &buf[..len];
+
+            if data.is_empty() {
+                continue;
+            }
+
+            // Discovery packet?
+            if data[0] == 0xD1 {
+                if let Ok(action) = discovery_udp.handle_packet(data, source).await {
+                    match action {
+                        DiscoveryAction::CookieSent { .. } => {
+                            println!("  [{}] Spray from {} -> cookie sent", now_str(), source);
+                        }
+                        DiscoveryAction::FragmentReceived => {}
+                        DiscoveryAction::IdentityVerified {
+                            public_key,
+                            ipv6,
+                            ..
+                        } => {
+                            println!("  [{}] Identity verified: {} ({})", now_str(), ipv6, source);
+                            if let Ok(responder) = Responder::new(node_udp.keys.static_key.clone()) {
+                                let info = PeerInfo {
+                                    ipv6,
+                                    endpoint: source,
+                                    public_key,
+                                };
+                                let mut p = pending_udp.lock().await;
+                                p.insert(source, PendingHandshake { peer_info: info, responder });
+                                println!("  [{}] Awaiting handshake from {}", now_str(), source);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Check pending handshake
+            let mut p = pending_udp.lock().await;
+            if let Some(pending_hs) = p.remove(&source) {
+                let PendingHandshake { peer_info, mut responder } = pending_hs;
+                if responder.read_message_1(data).is_ok() {
+                    let mut hs_buf = vec![0u8; 65535];
+                    if let Ok((n2, mut transport)) = responder.write_message_2_and_finalize(&mut hs_buf) {
+                        drop(p);
+                        let _ = node_udp.socket.send_to(&hs_buf[..n2], source).await;
+                        println!("  [{}] Handshake msg 2 sent to {}", now_str(), source);
+
+                        // Exchange IPv6
+                        let mut msg_buf = vec![0u8; 256];
+                        if let Ok(n) = transport.send(&node_udp.ipv6().octets(), &mut msg_buf) {
+                            let _ = node_udp.socket.send_to(&msg_buf[..n], source).await;
+                        }
+
+                        // Receive peer IPv6
+                        if let Ok(Ok((n, _))) = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            node_udp.socket.recv_from(&mut buf),
+                        ).await {
+                            let mut dec_buf = vec![0u8; 256];
+                            if let Ok(dn) = transport.receive(&buf[..n], &mut dec_buf) {
+                                if dn == 16 {
+                                    let peer_ipv6 = std::net::Ipv6Addr::from(
+                                        <[u8; 16]>::try_from(&dec_buf[..16]).unwrap(),
+                                    );
+                                    println!("  [{}] Handshake complete! Peer: {}", now_str(), peer_ipv6);
+                                    let info = PeerInfo {
+                                        ipv6: peer_ipv6,
+                                        endpoint: source,
+                                        public_key: peer_info.public_key,
+                                    };
+                                    node_udp.peer_table.add_peer(info, transport).await;
+                                    println!("  [{}] Peer added to routing table", now_str());
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    p.insert(source, PendingHandshake { peer_info, responder });
+                }
+                continue;
+            }
+            drop(p);
+
+            // Established peer? Route inbound
+            let peers = node_udp.peer_table.all_peers().await;
+            if peers.iter().any(|p| p.endpoint == source) {
+                match node_udp.router.route_inbound(source, data).await {
+                    Ok(plaintext) => {
+                        let _ = tun_tx_udp.send(plaintext).await;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    });
+
+    // Step 4: TUN task (handles both read from TUN and write to TUN)
+    let node_tun = Arc::clone(&node);
+    let tun_task = tokio::spawn(async move {
+        let mut read_buf = vec![0u8; mtu + 64];
+        loop {
+            tokio::select! {
+                // Read from TUN → route outbound → send via UDP
+                result = tun.read(&mut read_buf) => {
+                    match result {
+                        Ok(n) => {
+                            let packet = &read_buf[..n];
+                            match node_tun.router.route_outbound(packet).await {
+                                Ok(Some((endpoint, encrypted))) => {
+                                    let _ = node_tun.socket.send_to(&encrypted, endpoint).await;
+                                }
+                                Ok(None) => {}
+                                Err(_) => {}
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                // Write to TUN ← from channel (inbound packets from peers)
+                Some(packet) = tun_rx.recv() => {
+                    let _ = tun.write(&packet).await;
+                }
+            }
+        }
+    });
+
+    println!("  [{}] Data plane running. Press Ctrl+C to stop.", now_str());
+
+    // Wait for any task to finish
+    tokio::select! {
+        _ = udp_task => {},
+        _ = tun_task => {},
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn run(_node: Arc<Node>) -> Result<(), NodeError> {
+    Err(NodeError::Nat("TUN device only supported on Linux".into()))
 }
 
 fn now_str() -> String {

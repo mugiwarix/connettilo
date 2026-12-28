@@ -271,19 +271,109 @@ impl TunManager {
 
     /// Create and configure the TUN device.
     ///
-    /// This is a placeholder for the actual TUN device creation.
-    /// The real implementation would use the `tun` crate to:
-    /// 1. Open /dev/net/tun
-    /// 2. Create a TUN interface with the configured name
-    /// 3. Assign the IPv6 address
-    /// 4. Bring the interface up
-    /// 5. Add routes for the overlay network
-    pub fn create(&self) -> Result<TunDevice, LanError> {
-        // Placeholder: actual implementation requires root and uses the `tun` crate.
-        // For now, return a mock device for testing.
-        Err(LanError::Tun(
-            "TUN device creation requires root. Use TunDevice::mock() for testing.".into(),
-        ))
+    /// On Linux:
+    /// 1. Creates a TUN device using the `tun` crate (sync)
+    /// 2. Configures IPv6 address, MTU, and routes using the `ip` command
+    /// 3. Converts to async for tokio I/O
+    ///
+    /// Requires root or CAP_NET_ADMIN.
+    #[cfg(target_os = "linux")]
+    pub fn create(&self) -> Result<RealTunDevice, LanError> {
+        use tun::Configuration;
+        use tun::AbstractDevice;
+
+        // Step 1: Create the TUN device (sync, to get the name)
+        let mut config = Configuration::default();
+        config.platform_config(|c| {
+            c.ensure_root_privileges(true);
+        });
+
+        let dev = tun::create(&config)
+            .map_err(|e| LanError::Tun(format!("failed to create TUN: {}", e)))?;
+
+        let name = dev.tun_name()
+            .map_err(|e| LanError::Tun(format!("get name: {}", e)))?;
+
+        // Step 2: Configure IPv6 using the `ip` command
+        self.configure_ipv6(&name)?;
+
+        // Step 3: Convert to async
+        let async_dev = tun::AsyncDevice::new(dev)
+            .map_err(|e| LanError::Tun(format!("async conversion: {}", e)))?;
+
+        Ok(RealTunDevice {
+            dev: async_dev,
+            name,
+            mtu: self.config.mtu,
+        })
+    }
+
+    /// Configure IPv6 address, MTU, and bring the interface up using `ip` command.
+    #[cfg(target_os = "linux")]
+    fn configure_ipv6(&self, name: &str) -> Result<(), LanError> {
+        use std::process::Command;
+
+        let ipv6 = self.config.ipv6.to_string();
+        let mtu = self.config.mtu.to_string();
+
+        // Assign IPv6 address
+        let output = Command::new("ip")
+            .args(["-6", "addr", "add", &format!("{}/64", ipv6), "dev", name])
+            .output()
+            .map_err(|e| LanError::Tun(format!("ip addr add: {}", e)))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Ignore "File exists" errors (address already assigned)
+            if !stderr.contains("File exists") {
+                return Err(LanError::Tun(format!("ip addr add failed: {}", stderr)));
+            }
+        }
+
+        // Set MTU
+        let output = Command::new("ip")
+            .args(["link", "set", "dev", name, "mtu", &mtu])
+            .output()
+            .map_err(|e| LanError::Tun(format!("ip link set mtu: {}", e)))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(LanError::Tun(format!("ip link set mtu failed: {}", stderr)));
+        }
+
+        // Bring interface up
+        let output = Command::new("ip")
+            .args(["link", "set", "dev", name, "up"])
+            .output()
+            .map_err(|e| LanError::Tun(format!("ip link set up: {}", e)))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(LanError::Tun(format!("ip link set up failed: {}", stderr)));
+        }
+
+        Ok(())
+    }
+
+    /// Add a route for a peer's IPv6 address through the TUN interface.
+    #[cfg(target_os = "linux")]
+    pub fn add_peer_route(&self, name: &str, peer_ipv6: &Ipv6Addr) -> Result<(), LanError> {
+        use std::process::Command;
+
+        let output = Command::new("ip")
+            .args(["-6", "route", "add", &format!("{}/128", peer_ipv6), "dev", name])
+            .output()
+            .map_err(|e| LanError::Tun(format!("ip route add: {}", e)))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Ignore "File exists" errors
+            if !stderr.contains("File exists") {
+                return Err(LanError::Tun(format!("ip route add failed: {}", stderr)));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn create(&self) -> Result<RealTunDevice, LanError> {
+        Err(LanError::Tun("TUN device only supported on Linux".into()))
     }
 
     /// Get the TUN configuration.
@@ -292,10 +382,51 @@ impl TunManager {
     }
 }
 
+/// A real TUN device backed by the `tun` crate.
+#[cfg(target_os = "linux")]
+pub struct RealTunDevice {
+    dev: tun::AsyncDevice,
+    name: String,
+    mtu: u16,
+}
+
+#[cfg(target_os = "linux")]
+impl RealTunDevice {
+    /// Get the interface name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Read a packet from the TUN interface (outbound, from OS to peer).
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, LanError> {
+        use tokio::io::AsyncReadExt;
+        self.dev
+            .read(buf)
+            .await
+            .map_err(|e| LanError::Tun(format!("read failed: {}", e)))
+    }
+
+    /// Write a packet to the TUN interface (inbound, from peer to OS).
+    pub async fn write(&mut self, packet: &[u8]) -> Result<(), LanError> {
+        use tokio::io::AsyncWriteExt;
+        self.dev
+            .write_all(packet)
+            .await
+            .map_err(|e| LanError::Tun(format!("write failed: {}", e)))
+    }
+
+    /// Get the MTU of the device.
+    pub fn mtu(&self) -> u16 {
+        self.mtu
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub struct RealTunDevice;
+
 /// A TUN device for reading and writing IPv6 packets.
 ///
 /// This is an abstraction over the actual TUN interface.
-/// The real implementation wraps the `tun` crate's device.
 /// The mock implementation is used for testing.
 pub struct TunDevice {
     /// Channel for receiving packets from the OS (to be sent to peers).
