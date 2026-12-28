@@ -151,3 +151,31 @@ NIX - reproducible environment
 # Open points
 
 - Fragment reassembly timeout and buffer limits for Phase 3.
+
+---
+
+## Configuration (v2 — symmetric nodes)
+
+Nodes are configured via `~/.connettilo/config.yaml`:
+
+```yaml
+port: 41800              # UDP listen port
+spray_interval: 5        # seconds between subnet spray cycles
+concurrency: 64          # max concurrent UDP sends per cycle
+subnets:                 # CIDR ranges to spray for discovery
+  - 10.27.201.0/24
+  - 151.218.236.0/22
+accepted_keys:           # ML-DSA-87 pubkeys (hex) — allowlist
+  - "hex-encoded-key..."
+```
+
+See `config.example.yaml` for a annotated template.
+
+### Node behavior
+
+- Single command: `connettilo` (no subcommands for serve/connect/discover)
+- Symmetric: every node sprays, responds to sprays, and initiates on cookie receipt
+- IPv6 tie-breaking prevents duplicate handshakes when both sides spray each other
+- Allowlist: only accept peers whose ML-DSA-87 pubkey is in `accepted_keys`
+- Gossip: after handshake, nodes exchange known peer endpoints over the encrypted channel
+- Targeted spray: gossiped endpoints are sprayed directly every 5s (no subnet scan needed)
