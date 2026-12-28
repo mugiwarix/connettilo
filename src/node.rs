@@ -201,6 +201,16 @@ pub async fn run_node(node: Arc<Node>, config: Config) -> Result<(), NodeError> 
     println!("  Our KEM pubkey (hex, first 64): {}", &hex::encode(&our_kem_pubkey)[..64]);
     println!();
 
+    // Try UPnP port mapping if enabled
+    if config.upnp {
+        let port = config.port;
+        tokio::spawn(async move {
+            if let Err(e) = run_upnp_mapping(port).await {
+                eprintln!("  [upnp] {}", e);
+            }
+        });
+    }
+
     // Start spray sender if subnets are configured
     if !config.subnets.is_empty() && config.spray_interval > 0 {
         let subnet_refs: Vec<&str> = config.subnets.iter().map(|s| s.as_str()).collect();
@@ -970,4 +980,46 @@ fn now_str() -> String {
         .unwrap_or(Duration::ZERO)
         .as_secs();
     format!("{:>8}", secs % 100000)
+}
+
+/// Run UPnP port mapping with periodic renewal.
+///
+/// Discovers a UPnP IGD on the local network, maps the connettilo port,
+/// and renews the lease before it expires.
+async fn run_upnp_mapping(port: u16) -> Result<(), String> {
+    use crate::upnp;
+
+    // Get local IP address by connecting to a public DNS server
+    let local_ip = {
+        let socket = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| e.to_string())?;
+        socket.connect("8.8.8.8:80").await.map_err(|e| e.to_string())?;
+        match socket.local_addr().map_err(|e| e.to_string())?.ip() {
+            IpAddr::V4(ip) => ip,
+            IpAddr::V6(_) => return Err("UPnP requires IPv4".into()),
+        }
+    };
+
+    println!("  [upnp] Discovering IGD on local network (local IP: {})...", local_ip);
+
+    const LEASE_DURATION: u32 = 3600; // 1 hour
+    const RENEW_INTERVAL: u64 = 1800; // Renew every 30 minutes
+
+    loop {
+        match upnp::try_map_port(port, local_ip, LEASE_DURATION).await {
+            Ok((_device, external_ip)) => {
+                println!("  [upnp] Port {} mapped! External IP: {}:{}", port, external_ip, port);
+                println!("  [upnp] Peers can reach you at {}:{}", external_ip, port);
+            }
+            Err(e) => {
+                eprintln!("  [upnp] Mapping failed: {}", e);
+                // Retry less aggressively on failure
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
+        }
+
+        // Wait before renewing
+        tokio::time::sleep(Duration::from_secs(RENEW_INTERVAL)).await;
+        println!("  [upnp] Renewing port mapping...");
+    }
 }

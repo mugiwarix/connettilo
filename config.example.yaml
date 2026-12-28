@@ -22,3 +22,6 @@ subnets:
 accepted_keys: []
   # - "d677a26c783fd91bc502684c1d7c7e440a7c2b2611d58368388c3427e6d8bdd7..."
   # - "0775541930260941aa93a4a0041501e882b5148316efb1d699dfc94c1daf0b7a..."
+
+# Enable UPnP port mapping (automatically open port on UPnP-enabled routers)
+upnp: true

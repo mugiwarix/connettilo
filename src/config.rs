@@ -55,6 +55,10 @@ pub struct Config {
     /// If empty, all peers are accepted (open mode).
     #[serde(default)]
     pub accepted_keys: Vec<String>,
+
+    /// Enable UPnP port mapping (default: true)
+    #[serde(default = "default_upnp")]
+    pub upnp: bool,
 }
 
 fn default_port() -> u16 {
@@ -67,6 +71,10 @@ fn default_interval() -> u64 {
 
 fn default_concurrency() -> usize {
     64
+}
+
+fn default_upnp() -> bool {
+    true
 }
 
 impl Config {
@@ -127,6 +135,7 @@ impl Config {
                 "151.218.236.0/22".to_string(),
             ],
             accepted_keys: vec![],
+            upnp: true,
         }
     }
 }
@@ -139,6 +148,7 @@ impl Default for Config {
             concurrency: default_concurrency(),
             subnets: Vec::new(),
             accepted_keys: Vec::new(),
+            upnp: default_upnp(),
         }
     }
 }
