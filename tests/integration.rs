@@ -373,7 +373,7 @@ fn test_fragment_reassembly() {
 
     assert!(fragments.len() >= 5, "should have at least 5 fragments");
 
-    let mut reassembler = FragmentReassembler::new(42, fragments.len() as u16);
+    let mut reassembler = FragmentReassembler::new(42, fragments.len() as u16).expect("new failed");
 
     let mut result = None;
     for frag in fragments {

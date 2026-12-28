@@ -51,6 +51,19 @@ pub const COOKIE_VALIDITY: Duration = Duration::from_secs(300);
 /// Fragment reassembly timeout (30 seconds).
 pub const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum concurrent reassembly sessions.
+/// Prevents memory exhaustion from many spoofed fragment streams.
+pub const MAX_REASSEMBLY_SESSIONS: usize = 64;
+
+/// Maximum fragments per reassembly session.
+/// At 1193 bytes per fragment, 64 fragments = ~76KB max payload.
+/// The key exchange payload is ~7.3KB (7 fragments), so 64 is generous.
+pub const MAX_FRAGMENTS_PER_SESSION: u16 = 64;
+
+/// Maximum total bytes across all reassembly buffers (1MB).
+/// Prevents cumulative memory exhaustion.
+pub const MAX_REASSEMBLY_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum DiscoveryError {
     #[error("io error: {0}")]
@@ -71,6 +84,12 @@ pub enum DiscoveryError {
     Ipv6Mismatch { announced: String, derived: String },
     #[error("fragment reassembly timeout")]
     ReassemblyTimeout,
+    #[error("too many reassembly sessions")]
+    TooManySessions,
+    #[error("too many fragments in session")]
+    TooManyFragments,
+    #[error("reassembly buffer limit exceeded")]
+    BufferLimitExceeded,
     #[error("invalid fragment")]
     InvalidFragment,
     #[error("hash error: {0}")]
@@ -368,14 +387,17 @@ pub struct FragmentReassembler {
 }
 
 impl FragmentReassembler {
-    pub fn new(frag_id: u16, frag_total: u16) -> Self {
-        Self {
+    pub fn new(frag_id: u16, frag_total: u16) -> Result<Self, DiscoveryError> {
+        if frag_total == 0 || frag_total > MAX_FRAGMENTS_PER_SESSION {
+            return Err(DiscoveryError::TooManyFragments);
+        }
+        Ok(Self {
             frag_id,
             frag_total,
             fragments: vec![None; frag_total as usize],
             received: 0,
             first_received: SystemTime::now(),
-        }
+        })
     }
 
     /// Add a fragment. Returns Some(payload) when all fragments are received.
@@ -415,6 +437,15 @@ impl FragmentReassembler {
             .elapsed()
             .map(|e| e > REASSEMBLY_TIMEOUT)
             .unwrap_or(false)
+    }
+
+    /// Get the current buffer size in bytes (sum of received fragment payloads).
+    pub fn buffer_size(&self) -> usize {
+        self.fragments
+            .iter()
+            .filter_map(|f| f.as_ref())
+            .map(|f| f.len())
+            .sum()
     }
 }
 
@@ -649,14 +680,42 @@ impl DiscoveryResponder {
             KEY_EXCHANGE_TYPE => {
                 // Phase 3: Key exchange fragment
                 let frag = KeyExchangeFragment::from_bytes(data)?;
-                let key = (source, frag.frag_id);
 
+                // Validate fragment count early
+                if frag.frag_total == 0 || frag.frag_total > MAX_FRAGMENTS_PER_SESSION {
+                    return Err(DiscoveryError::TooManyFragments);
+                }
+
+                let key = (source, frag.frag_id);
                 let mut reassembly_map = self.reassembly.lock().await;
 
-                // Get or create reassembler
-                let reassembler = reassembly_map.entry(key).or_insert_with(|| {
-                    FragmentReassembler::new(frag.frag_id, frag.frag_total)
-                });
+                // Clean up timed-out sessions periodically
+                reassembly_map.retain(|_, r| !r.is_timed_out());
+
+                // Check if we need to create a new session
+                if !reassembly_map.contains_key(&key) {
+                    // Enforce session limit
+                    if reassembly_map.len() >= MAX_REASSEMBLY_SESSIONS {
+                        return Err(DiscoveryError::TooManySessions);
+                    }
+
+                    // Enforce total memory limit
+                    let total_bytes: usize = reassembly_map.values().map(|r| r.buffer_size()).sum();
+                    if total_bytes >= MAX_REASSEMBLY_BYTES {
+                        return Err(DiscoveryError::BufferLimitExceeded);
+                    }
+
+                    let reassembler = FragmentReassembler::new(frag.frag_id, frag.frag_total)?;
+                    reassembly_map.insert(key, reassembler);
+                }
+
+                // Check memory limit before adding fragment
+                let current_total: usize = reassembly_map.values().map(|r| r.buffer_size()).sum();
+                if current_total + frag.payload.len() > MAX_REASSEMBLY_BYTES {
+                    return Err(DiscoveryError::BufferLimitExceeded);
+                }
+
+                let reassembler = reassembly_map.get_mut(&key).unwrap();
 
                 // Check timeout
                 if reassembler.is_timed_out() {
@@ -816,7 +875,7 @@ mod tests {
         assert!(fragments.len() >= 5 && fragments.len() <= 7);
 
         // Reassemble
-        let mut reassembler = FragmentReassembler::new(12345, fragments.len() as u16);
+        let mut reassembler = FragmentReassembler::new(12345, fragments.len() as u16).expect("new failed");
         let mut result = None;
         for frag in fragments {
             if let Some(payload) = reassembler.add_fragment(frag).expect("add failed") {
@@ -826,6 +885,50 @@ mod tests {
 
         let reassembled = result.expect("reassembly incomplete");
         assert_eq!(reassembled, payload);
+    }
+
+    #[test]
+    fn test_reassembler_rejects_too_many_fragments() {
+        // MAX_FRAGMENTS_PER_SESSION + 1 should be rejected
+        let result = FragmentReassembler::new(1, MAX_FRAGMENTS_PER_SESSION + 1);
+        assert!(result.is_err());
+        match result {
+            Err(DiscoveryError::TooManyFragments) => {}
+            _ => panic!("expected TooManyFragments error"),
+        }
+    }
+
+    #[test]
+    fn test_reassembler_rejects_zero_fragments() {
+        let result = FragmentReassembler::new(1, 0);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_reassembler_buffer_size() {
+        let mut r = FragmentReassembler::new(1, 3).expect("new failed");
+        assert_eq!(r.buffer_size(), 0);
+
+        let frag = KeyExchangeFragment {
+            frag_id: 1,
+            frag_index: 0,
+            frag_total: 3,
+            payload: vec![0xAA; 100],
+        };
+        r.add_fragment(frag).expect("add failed");
+        assert_eq!(r.buffer_size(), 100);
+    }
+
+    #[test]
+    fn test_max_constants_are_reasonable() {
+        // Key exchange payload is ~7.3KB = ~7 fragments at 1193B each
+        // MAX_FRAGMENTS_PER_SESSION should be well above this
+        assert!(MAX_FRAGMENTS_PER_SESSION >= 16);
+        // MAX_REASSEMBLY_BYTES should be well above a single key exchange
+        assert!(MAX_REASSEMBLY_BYTES >= 65536);
+        // Session limit should be reasonable
+        assert!(MAX_REASSEMBLY_SESSIONS >= 16);
+        assert!(MAX_REASSEMBLY_SESSIONS <= 1024);
     }
 
     #[test]
