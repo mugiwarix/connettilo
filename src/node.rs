@@ -267,60 +267,37 @@ pub async fn serve(node: Arc<Node>) -> Result<(), NodeError> {
                                 n2
                             );
 
-                            // Exchange IPv6 addresses over the encrypted channel.
-                            // Send our IPv6 as the first encrypted message.
+                            // Exchange identity (IPv6 + ML-DSA pubkey)
                             let mut transport = transport;
-                            let mut msg_buf = [0u8; 256];
-                            let our_ipv6 = node.ipv6().octets();
-                            match transport.send(&our_ipv6, &mut msg_buf) {
-                                Ok(n) => {
-                                    let _ = node.socket.send_to(&msg_buf[..n], source).await;
-                                }
-                                Err(e) => {
-                                    println!("  [{}] Failed to send IPv6: {}", now_str(), e);
-                                }
-                            }
-
-                            // Wait for peer's IPv6
-                            match tokio::time::timeout(
-                                Duration::from_secs(5),
-                                node.socket.recv_from(&mut buf),
-                            )
-                            .await
-                            {
-                                Ok(Ok((n, src))) if src == source => {
-                                    let mut dec_buf = [0u8; 256];
-                                    if let Ok(dn) = transport.receive(&buf[..n], &mut dec_buf) {
-                                        if dn == 16 {
-                                            let peer_ipv6 =
-                                                std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&dec_buf[..16]).unwrap());
-                                            println!(
-                                                "  [{}] Handshake complete! Peer IPv6: {}",
-                                                now_str(),
-                                                peer_ipv6
-                                            );
-
-                                            // Update peer info with verified IPv6
-                                            let info = PeerInfo {
-                                                ipv6: peer_ipv6,
-                                                endpoint: source,
-                                                public_key: peer_info.public_key,
-                                            };
-                                            node.peer_table
-                                                .add_peer(info, transport)
-                                                .await;
-                                            println!(
-                                                "  [{}] Peer added to routing table",
-                                                now_str()
-                                            );
-                                        }
-                                    }
-                                }
-                                _ => {
+                            match exchange_identity(
+                                &node.socket,
+                                &mut transport,
+                                &node.ipv6(),
+                                &node.keys.identity.public_key(),
+                                source,
+                                true, // responder: send first
+                            ).await {
+                                Ok((peer_ipv6, peer_pubkey)) => {
                                     println!(
-                                        "  [{}] Timeout waiting for peer IPv6",
+                                        "  [{}] Handshake complete! Peer IPv6: {}",
+                                        now_str(),
+                                        peer_ipv6
+                                    );
+                                    let info = PeerInfo {
+                                        ipv6: peer_ipv6,
+                                        endpoint: source,
+                                        public_key: peer_pubkey,
+                                    };
+                                    node.peer_table
+                                        .add_peer(info, transport)
+                                        .await;
+                                    println!(
+                                        "  [{}] Peer added to routing table",
                                         now_str()
                                     );
+                                }
+                                Err(e) => {
+                                    println!("  [{}] Identity exchange failed: {}", now_str(), e);
                                 }
                             }
                         }
@@ -431,36 +408,17 @@ pub async fn connect(
 
     println!("  [{}] Handshake complete!", now_str());
 
-    // Exchange IPv6 addresses over the encrypted channel.
-    // First, receive the peer's IPv6 (they send first as responder).
-    println!("  [{}] Exchanging IPv6 addresses...", now_str());
-
-    let (n, _src) = tokio::time::timeout(
-        Duration::from_secs(5),
-        node.socket.recv_from(&mut buf),
+    // Exchange identity (IPv6 + ML-DSA pubkey) over encrypted channel
+    println!("  [{}] Exchanging identity...", now_str());
+    let (peer_ipv6, peer_pubkey) = exchange_identity(
+        &node.socket,
+        &mut transport,
+        &node.ipv6(),
+        &node.keys.identity.public_key(),
+        peer_addr,
+        false, // initiator: receive first
     )
-    .await
-    .map_err(|_| NodeError::Timeout)?
-    .map_err(|e: std::io::Error| NodeError::Io(e))?;
-
-    let mut dec_buf = [0u8; 256];
-    let dn = transport
-        .receive(&buf[..n], &mut dec_buf)
-        .map_err(|e| NodeError::Transport(e.to_string()))?;
-
-    let peer_ipv6 = if dn == 16 {
-        std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&dec_buf[..16]).unwrap())
-    } else {
-        return Err(NodeError::HandshakeFailed("invalid IPv6 exchange".into()));
-    };
-
-    // Send our IPv6
-    let mut msg_buf = [0u8; 256];
-    let our_ipv6 = node.ipv6().octets();
-    let n = transport
-        .send(&our_ipv6, &mut msg_buf)
-        .map_err(|e| NodeError::Transport(e.to_string()))?;
-    node.socket.send_to(&msg_buf[..n], peer_addr).await?;
+    .await?;
 
     println!("  [{}] Peer IPv6: {}", now_str(), peer_ipv6);
     println!();
@@ -473,7 +431,7 @@ pub async fn connect(
     let info = PeerInfo {
         ipv6: peer_ipv6,
         endpoint: peer_addr,
-        public_key: vec![], // ML-DSA pubkey would be exchanged separately
+        public_key: peer_pubkey,
     };
     node.peer_table.add_peer(info, transport).await;
 
@@ -531,6 +489,84 @@ pub async fn status(node: &Node) -> Result<(), NodeError> {
     }
 
     Ok(())
+}
+
+/// Exchange identity (IPv6 + ML-DSA public key) over an encrypted transport.
+///
+/// Message format: [IPv6(16) + ML-DSA-87 pubkey(2592)] = 2608 bytes.
+///
+/// If `is_responder` is true, sends first then receives.
+/// If `is_responder` is false, receives first then sends.
+///
+/// Returns the peer's (IPv6, ML-DSA public key).
+async fn exchange_identity(
+    socket: &UdpSocket,
+    transport: &mut crate::transport::PqTransport,
+    our_ipv6: &std::net::Ipv6Addr,
+    our_pubkey: &[u8],
+    peer_addr: SocketAddr,
+    is_responder: bool,
+) -> Result<(std::net::Ipv6Addr, Vec<u8>), NodeError> {
+    const IDENTITY_SIZE: usize = 16 + 2592; // IPv6 + ML-DSA-87 pubkey
+
+    let mut buf = vec![0u8; 65535];
+    let mut send_buf = vec![0u8; IDENTITY_SIZE + 64];
+
+    // Build our identity message
+    let mut identity_msg = Vec::with_capacity(IDENTITY_SIZE);
+    identity_msg.extend_from_slice(&our_ipv6.octets());
+    identity_msg.extend_from_slice(our_pubkey);
+
+    async fn send_identity(
+        socket: &UdpSocket,
+        transport: &mut crate::transport::PqTransport,
+        msg: &[u8],
+        send_buf: &mut [u8],
+        peer_addr: SocketAddr,
+    ) -> Result<(), NodeError> {
+        let n = transport
+            .send(msg, send_buf)
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        socket.send_to(&send_buf[..n], peer_addr).await?;
+        Ok(())
+    }
+
+    async fn recv_identity(
+        socket: &UdpSocket,
+        transport: &mut crate::transport::PqTransport,
+        buf: &mut [u8],
+        _peer_addr: SocketAddr,
+    ) -> Result<(std::net::Ipv6Addr, Vec<u8>), NodeError> {
+        let (n, _src) = tokio::time::timeout(
+            Duration::from_secs(5),
+            socket.recv_from(buf),
+        )
+        .await
+        .map_err(|_| NodeError::Timeout)?
+        .map_err(|e: std::io::Error| NodeError::Io(e))?;
+
+        let mut dec_buf = vec![0u8; IDENTITY_SIZE + 64];
+        let dn = transport
+            .receive(&buf[..n], &mut dec_buf)
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+
+        if dn < IDENTITY_SIZE {
+            return Err(NodeError::HandshakeFailed("identity message too short".into()));
+        }
+
+        let ipv6 = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&dec_buf[..16]).unwrap());
+        let pubkey = dec_buf[16..16 + 2592].to_vec();
+        Ok((ipv6, pubkey))
+    }
+
+    if is_responder {
+        send_identity(socket, transport, &identity_msg, &mut send_buf, peer_addr).await?;
+        recv_identity(socket, transport, &mut buf, peer_addr).await
+    } else {
+        let result = recv_identity(socket, transport, &mut buf, peer_addr).await?;
+        send_identity(socket, transport, &identity_msg, &mut send_buf, peer_addr).await?;
+        Ok(result)
+    }
 }
 
 /// Configuration for an outgoing peer connection.
@@ -617,32 +653,16 @@ pub async fn connect_to_peer(
         .read_message_2_and_finalize(&buf[..n2])
         .map_err(|e| NodeError::HandshakeFailed(e.to_string()))?;
 
-    // Exchange IPv6: receive peer's, send ours
-    let (n, _src) = tokio::time::timeout(
-        Duration::from_secs(5),
-        node.socket.recv_from(&mut buf),
+    // Exchange identity (IPv6 + ML-DSA pubkey) over encrypted channel
+    let (peer_ipv6, peer_pubkey) = exchange_identity(
+        &node.socket,
+        &mut transport,
+        &node.ipv6(),
+        &node.keys.identity.public_key(),
+        peer_addr,
+        false, // initiator: receive first, then send
     )
-    .await
-    .map_err(|_| NodeError::Timeout)?
-    .map_err(|e: std::io::Error| NodeError::Io(e))?;
-
-    let mut dec_buf = [0u8; 256];
-    let dn = transport
-        .receive(&buf[..n], &mut dec_buf)
-        .map_err(|e| NodeError::Transport(e.to_string()))?;
-
-    let peer_ipv6 = if dn == 16 {
-        std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&dec_buf[..16]).unwrap())
-    } else {
-        return Err(NodeError::HandshakeFailed("invalid IPv6 exchange".into()));
-    };
-
-    // Send our IPv6
-    let mut msg_buf = [0u8; 256];
-    let n = transport
-        .send(&node.ipv6().octets(), &mut msg_buf)
-        .map_err(|e| NodeError::Transport(e.to_string()))?;
-    node.socket.send_to(&msg_buf[..n], peer_addr).await?;
+    .await?;
 
     println!("  [{}] Connected to {} (IPv6: {})", now_str(), peer_addr, peer_ipv6);
 
@@ -650,7 +670,7 @@ pub async fn connect_to_peer(
     let info = PeerInfo {
         ipv6: peer_ipv6,
         endpoint: peer_addr,
-        public_key: vec![],
+        public_key: peer_pubkey,
     };
     node.peer_table.add_peer(info, transport).await;
 
@@ -796,38 +816,33 @@ pub async fn run(node: Arc<Node>, peers: Vec<PeerConfig>) -> Result<(), NodeErro
                         let _ = node_udp.socket.send_to(&hs_buf[..n2], source).await;
                         println!("  [{}] Handshake msg 2 sent to {}", now_str(), source);
 
-                        // Exchange IPv6
-                        let mut msg_buf = vec![0u8; 256];
-                        if let Ok(n) = transport.send(&node_udp.ipv6().octets(), &mut msg_buf) {
-                            let _ = node_udp.socket.send_to(&msg_buf[..n], source).await;
-                        }
-
-                        // Receive peer IPv6
-                        if let Ok(Ok((n, _))) = tokio::time::timeout(
-                            Duration::from_secs(3),
-                            node_udp.socket.recv_from(&mut buf),
+                        // Exchange identity (IPv6 + ML-DSA pubkey)
+                        match exchange_identity(
+                            &node_udp.socket,
+                            &mut transport,
+                            &node_udp.ipv6(),
+                            &node_udp.keys.identity.public_key(),
+                            source,
+                            true, // responder: send first, then receive
                         ).await {
-                            let mut dec_buf = vec![0u8; 256];
-                            if let Ok(dn) = transport.receive(&buf[..n], &mut dec_buf) {
-                                if dn == 16 {
-                                    let peer_ipv6 = std::net::Ipv6Addr::from(
-                                        <[u8; 16]>::try_from(&dec_buf[..16]).unwrap(),
-                                    );
-                                    println!("  [{}] Handshake complete! Peer: {}", now_str(), peer_ipv6);
-                                    let info = PeerInfo {
-                                        ipv6: peer_ipv6,
-                                        endpoint: source,
-                                        public_key: peer_info.public_key,
-                                    };
-                                    node_udp.peer_table.add_peer(info, transport).await;
-                                    // Add TUN route for this peer
-                                    if let Err(e) = add_tun_route(&tun_name_udp, &peer_ipv6) {
-                                        println!("  [{}] Failed to add route: {}", now_str(), e);
-                                    } else {
-                                        println!("  [{}] Route added for {}", now_str(), peer_ipv6);
-                                    }
-                                    println!("  [{}] Peer added to routing table", now_str());
+                            Ok((peer_ipv6, peer_pubkey)) => {
+                                println!("  [{}] Handshake complete! Peer: {}", now_str(), peer_ipv6);
+                                let info = PeerInfo {
+                                    ipv6: peer_ipv6,
+                                    endpoint: source,
+                                    public_key: peer_pubkey,
+                                };
+                                node_udp.peer_table.add_peer(info, transport).await;
+                                // Add TUN route for this peer
+                                if let Err(e) = add_tun_route(&tun_name_udp, &peer_ipv6) {
+                                    println!("  [{}] Failed to add route: {}", now_str(), e);
+                                } else {
+                                    println!("  [{}] Route added for {}", now_str(), peer_ipv6);
                                 }
+                                println!("  [{}] Peer added to routing table", now_str());
+                            }
+                            Err(e) => {
+                                println!("  [{}] Identity exchange failed: {}", now_str(), e);
                             }
                         }
                     }
