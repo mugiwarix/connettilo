@@ -241,6 +241,41 @@ pub async fn run_node(node: Arc<Node>, config: Config) -> Result<(), NodeError> 
     let gossiped_endpoints: Arc<Mutex<std::collections::HashSet<SocketAddr>>> =
         Arc::new(Mutex::new(std::collections::HashSet::new()));
 
+    // Targeted spray task: periodically spray to gossiped endpoints
+    {
+        let socket = Arc::clone(&node.socket);
+        let identity = Arc::new(node.keys.identity.clone());
+        let gossiped = Arc::clone(&gossiped_endpoints);
+        let connected = Arc::clone(&connected_endpoints);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+
+                let targets: Vec<SocketAddr> = {
+                    let gossip_set = gossiped.lock().await;
+                    let conn_set = connected.lock().await;
+                    gossip_set.iter()
+                        .filter(|ep| !conn_set.contains(ep))
+                        .cloned()
+                        .collect()
+                };
+
+                if targets.is_empty() {
+                    continue;
+                }
+
+                let packet = SprayPacket::new(&identity);
+                let bytes = packet.to_bytes();
+
+                for target in &targets {
+                    // Send directly to the gossiped endpoint (IP + port)
+                    let _ = socket.send_to(&bytes, *target).await;
+                }
+            }
+        });
+    }
+
     println!("Listening on port {}...", node.port);
     println!();
 
